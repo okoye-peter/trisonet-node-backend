@@ -4,6 +4,7 @@ import express, { Request, Response, NextFunction } from 'express';
 import cors from 'cors';
 import helmet from 'helmet';
 import cookieParser from 'cookie-parser';
+import { csrfGuard, getAllowedOrigins } from './middlewares/auth';
 import { morganMiddleware } from './middlewares/morganMiddleware';
 import { errorHandler } from './middlewares/errorHandler';
 import { auditContextMiddleware } from './middlewares/auditContext';
@@ -67,11 +68,7 @@ app.use(helmet({
 
 app.use(cors({
     origin: (origin: string | undefined, callback: (err: Error | null, allow?: boolean) => void) => {
-        const rawOrigins = process.env.ALLOWED_ORIGINS || '';
-        const allowedLinks = rawOrigins
-            .split(',')
-            .map((link: string) => link.replace(/['"]/g, '').trim())
-            .filter(Boolean);
+        const allowedLinks = getAllowedOrigins();
 
         // Allow internal requests or tools like Postman (where origin is undefined)
         if (!origin) return callback(null, true);
@@ -94,6 +91,8 @@ app.use(cors({
 app.use(express.json());
 app.use(express.urlencoded({ extended: true }));
 app.use(cookieParser());
+// Cookie sessions: block cross-site state-changing requests (see middlewares/auth.ts).
+app.use(csrfGuard);
 app.use(auditContextMiddleware);
 
 // ─── Logging ──────────────────────────────────────────────────────────────────

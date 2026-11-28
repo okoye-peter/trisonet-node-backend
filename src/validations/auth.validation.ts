@@ -55,6 +55,7 @@ export const loginSchema = z.object({
 
 export const refreshTokenSchema = z.object({
     body: z.object({
-        refreshToken: z.string({ error: 'Refresh token is required' }).min(1, 'Refresh token is required'),
-    }),
+        // Optional: the web app sends it as an httpOnly cookie instead (see getNewToken).
+        refreshToken: z.string().min(1).optional(),
+    }).optional(),
 });

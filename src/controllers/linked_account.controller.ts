@@ -1,6 +1,7 @@
 import { Request, Response } from "express";
 import { asyncHandler } from "../middlewares/asyncHandler";
 import { sendSuccess } from "../utils/responseWrapper";
+import { issueSession } from "../utils/authCookies";
 import {
     listLinkedAccounts,
     requestLink,
@@ -36,6 +37,8 @@ export const removeLinkedAccount = asyncHandler(async (req: Request, res: Respon
 
 export const switchAccount = asyncHandler(async (req: Request, res: Response) => {
     const user = (req as any).user;
-    const session = await switchToAccount(user.id, BigInt(req.params.userId as string));
-    sendSuccess(res, 200, "Switched to partner account successfully", session);
+    const { sessionUserId, ...session } = await switchToAccount(user.id, BigInt(req.params.userId as string));
+    // Node-hosted accounts: replace the login cookies with the new account's session.
+    const tokens = sessionUserId ? await issueSession(req, res, sessionUserId) : {};
+    sendSuccess(res, 200, "Switched to partner account successfully", { ...session, ...tokens });
 });

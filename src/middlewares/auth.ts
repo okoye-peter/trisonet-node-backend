@@ -9,20 +9,26 @@ import { ROLES, STORE_GUEST_ALLOWED_PATH_PREFIXES } from '../config/constants';
 import { setAuditUser } from './auditContext';
 import { PatronAdminLinkService } from '../services/patron_admin_link.service';
 import { hasPaidPatronActivation } from '../services/patron_activation';
+import { ACCESS_COOKIE, REFRESH_COOKIE, isSocketToken } from '../utils/authCookies';
 
 interface JwtPayload {
     id: string;
 }
 
+// Bearer header for non-browser clients; the httpOnly session cookie for the web app (utils/authCookies.ts).
 const extractToken = (req: Request): string | undefined => {
     if (req.headers.authorization && req.headers.authorization.startsWith('Bearer')) {
         return req.headers.authorization.split(' ')[1];
     }
-    return req.cookies?.jwt;
+    return req.cookies?.[ACCESS_COOKIE];
 };
 
 const resolveUserFromToken = async (token: string) => {
     const decoded = jwt.verify(token, process.env.JWT_SECRET || 'secret') as JwtPayload;
+    // Socket tokens only open the chat/auction socket; they never authenticate API calls.
+    if (isSocketToken(decoded)) {
+        throw new Error('Socket token used for an API request');
+    }
     const userId = BigInt(decoded.id);
 
     // Set user ID for auditing context
@@ -42,6 +48,8 @@ const resolveUserFromToken = async (token: string) => {
     if (!currentUser || currentUser.deletedAt) {
         return null;
     }
+    // Never let the stored refresh token travel with req.user: handlers spread it into responses.
+    delete currentUser.refreshToken;
 
     let patronActivated = false;
     if (Number(currentUser.role) === ROLES.PATRON) {
@@ -120,4 +128,38 @@ export const restrictTo = (...roles: number[]) => {
         }
         next();
     };
+};
+
+
+const SAFE_METHODS = ['GET', 'HEAD', 'OPTIONS'];
+
+/** Origins allowed to call the API from a browser (ALLOWED_ORIGINS, comma separated). Shared with CORS. */
+export const getAllowedOrigins = (): string[] =>
+    (process.env.ALLOWED_ORIGINS || '')
+        .split(',')
+        .map((link: string) => link.replace(/['"]/g, '').trim())
+        .filter(Boolean);
+
+/**
+ * CSRF protection for cookie sessions. Browsers attach the session cookie automatically, so a state-changing
+ * request that relies on it must also:
+ *  - carry `X-Requested-With: XMLHttpRequest`, which another site can't add without passing CORS, and
+ *  - if it has an Origin header, come from an allowed origin.
+ * Requests with an Authorization header, or with no session cookie at all (webhooks, guests), aren't affected.
+ */
+export const csrfGuard = (req: Request, _res: Response, next: NextFunction) => {
+    if (SAFE_METHODS.includes(req.method)) return next();
+
+    const usesSessionCookie = !!(req.cookies?.[ACCESS_COOKIE] || req.cookies?.[REFRESH_COOKIE]);
+    if (!usesSessionCookie || req.headers.authorization) return next();
+
+    const origin = req.get('Origin');
+    const allowed = getAllowedOrigins();
+    if (origin && !allowed.includes(origin) && !allowed.includes('*')) {
+        return next(new AppError('Request blocked: unknown origin.', 403));
+    }
+    if (req.get('X-Requested-With') !== 'XMLHttpRequest') {
+        return next(new AppError('Request blocked: missing security header. Please refresh the page and try again.', 403));
+    }
+    next();
 };

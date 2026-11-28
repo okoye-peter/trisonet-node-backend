@@ -5,7 +5,10 @@ const globalForPrisma = globalThis as unknown as { prisma: PrismaClient };
 
 // const basePrisma = globalForPrisma.prisma ?? new PrismaClient({ log: ['query', 'error', 'warn'] });
 const basePrisma = globalForPrisma.prisma ?? new PrismaClient({
-    log: process.env.NODE_ENV === 'development' ? ['query', 'error', 'warn'] : ['error']
+    log: process.env.NODE_ENV === 'development' ? ['query', 'error', 'warn'] : ['error'],
+    // The stored refresh token must never end up in an API response (handlers often return whole user rows).
+    // Only the refresh endpoint reads it, with an explicit `omit: { refreshToken: false }`.
+    omit: { user: { refreshToken: true } },
 });
 
 if (process.env.NODE_ENV !== 'production') globalForPrisma.prisma = basePrisma;

@@ -7,6 +7,14 @@ import { asyncHandler } from "../middlewares/asyncHandler";
 import { AppError } from "../utils/AppError";
 import { sendSuccess } from "../utils/responseWrapper";
 import { signAccessToken, signRefreshToken } from "../utils/jwt";
+import {
+  issueSession,
+  setSessionCookies,
+  clearSessionCookies,
+  signSocketToken,
+  ACCESS_COOKIE,
+  REFRESH_COOKIE,
+} from "../utils/authCookies";
 import { createUser } from "../services/customer_registration.service";
 import { prisma } from "../config/prisma";
 import { ROLES, PHP_HOSTED_ROLES } from "../config/constants";
@@ -124,13 +132,7 @@ export const registerPatron = asyncHandler(
       return createdUser;
     });
 
-    const accessToken = signAccessToken(user.id.toString());
-    const refreshToken = signRefreshToken(user.id.toString());
-
-    await prisma.user.update({
-      where: { id: user.id },
-      data: { refreshToken },
-    });
+    const tokens = await issueSession(req, res, user.id);
 
     const patronPlan = planId
       ? await (prisma as any).patronPlan.findUnique({
@@ -138,12 +140,11 @@ export const registerPatron = asyncHandler(
         })
       : null;
     const wallets = await getSafeUserWallets(user.id);
-    const { password: _, ...userWithoutPassword } = user as any;
+    const { password: _, refreshToken: _rt, ...userWithoutPassword } = user as any;
 
     sendSuccess(res, 201, "Patron registered successfully", {
       user: { ...userWithoutPassword, wallets, patronPlan },
-      accessToken,
-      refreshToken,
+      ...tokens,
     });
   },
 );
@@ -219,13 +220,7 @@ export const login = asyncHandler(
     //     return next(new AppError('Your account requires level 2 verification to login.', 403));
     // }
 
-    const accessToken = signAccessToken(user.id.toString());
-    const refreshToken = signRefreshToken(user.id.toString());
-
-    await prisma.user.update({
-      where: { id: user.id },
-      data: { refreshToken },
-    });
+    const tokens = await issueSession(req, res, user.id);
 
     // Compute patron-specific fields
     let patronActivated = false;
@@ -251,19 +246,33 @@ export const login = asyncHandler(
         (await PatronAdminLinkService.isAdminMember(user.id));
     }
 
-    const { password: _, ...userWithoutPassword } = user as any;
+    const { password: _, refreshToken: _rt, ...userWithoutPassword } = user as any;
 
     sendSuccess(res, 200, "User logged in successfully", {
       user: { ...userWithoutPassword, wallets, patronPlan, patronActivated },
-      accessToken,
-      refreshToken,
+      ...tokens,
     });
   },
 );
 
+/**
+ * Rotates the session. The browser app sends nothing: the refresh token comes from the httpOnly cookie and the
+ * new tokens go back as cookies only. A refresh token in the body is the old localStorage flow: with
+ * `X-Auth-Mode: cookie` (the web app moving an old session to cookies) it also answers with cookies only;
+ * without it (non-browser clients) the tokens come back in the body as before.
+ */
 export const getNewToken = asyncHandler(
   async (req: Request, res: Response, next: NextFunction) => {
-    const { refreshToken } = req.body;
+    const cookieToken = req.cookies?.[REFRESH_COOKIE] as string | undefined;
+    const bodyToken = req.body?.refreshToken as string | undefined;
+    const refreshToken = cookieToken || bodyToken;
+    const answerWithCookies = !!cookieToken || String(req.get("X-Auth-Mode") ?? "").toLowerCase() === "cookie";
+
+    if (!refreshToken) {
+      clearSessionCookies(req, res);
+      return next(new AppError("Invalid refresh token", 401));
+    }
+
     try {
       const decoded = jwt.verify(
         refreshToken,
@@ -271,29 +280,77 @@ export const getNewToken = asyncHandler(
       ) as { id: string };
       const user = await prisma.user.findUnique({
         where: { id: BigInt(decoded.id) },
+        omit: { refreshToken: false }, // globally omitted (config/prisma.ts); needed here to compare
       });
 
       if (!user || user.refreshToken !== refreshToken || PHP_HOSTED_ROLES.includes(Number(user.role))) {
+        clearSessionCookies(req, res);
         return next(new AppError("Invalid refresh token", 401));
       }
 
       const newAccessToken = signAccessToken(user.id.toString());
       const newRefreshToken = signRefreshToken(user.id.toString());
 
-      await prisma.user.update({
-        where: { id: user.id },
+      // Rotate only if nobody rotated it meanwhile: two tabs refreshing at once must not both win.
+      const { count } = await prisma.user.updateMany({
+        where: { id: user.id, refreshToken },
         data: { refreshToken: newRefreshToken },
       });
+      if (!count) {
+        return next(new AppError("Session was refreshed elsewhere. Please retry.", 401));
+      }
+
+      if (answerWithCookies) {
+        setSessionCookies(req, res, newAccessToken, newRefreshToken);
+        return sendSuccess(res, 200, "Token refreshed successfully", {});
+      }
 
       sendSuccess(res, 200, "Token refreshed successfully", {
         accessToken: newAccessToken,
         refreshToken: newRefreshToken,
       });
     } catch (error) {
+      clearSessionCookies(req, res);
       return next(new AppError("Invalid refresh token", 401));
     }
   },
 );
+
+/**
+ * Ends the session: clears the cookies and revokes the refresh token on the server, so a copied refresh
+ * token stops working too. Always succeeds, even with no session.
+ */
+export const logout = asyncHandler(async (req: Request, res: Response) => {
+  const refreshToken = (req.cookies?.[REFRESH_COOKIE] as string | undefined) || (req.body?.refreshToken as string | undefined);
+  const accessToken =
+    (req.cookies?.[ACCESS_COOKIE] as string | undefined) ||
+    (req.headers.authorization?.startsWith("Bearer") ? req.headers.authorization.split(" ")[1] : undefined);
+
+  let userId: string | null = null;
+  for (const [token, secret] of [
+    [refreshToken, process.env.JWT_REFRESH_SECRET || "refresh_secret"],
+    [accessToken, process.env.JWT_SECRET || "secret"],
+  ] as const) {
+    if (!token || userId) continue;
+    try {
+      userId = (jwt.verify(token, secret) as { id: string }).id;
+    } catch {
+      // expired or invalid: try the other one
+    }
+  }
+
+  if (userId) {
+    await prisma.user.updateMany({ where: { id: BigInt(userId) }, data: { refreshToken: null } });
+  }
+  clearSessionCookies(req, res);
+  sendSuccess(res, 200, "Logged out successfully", {});
+});
+
+/** Short-lived token the browser uses only to open the chat/auction socket connection. */
+export const getSocketToken = asyncHandler(async (req: Request, res: Response) => {
+  const user = (req as any).user;
+  sendSuccess(res, 200, "Socket token issued", { token: signSocketToken(user.id) });
+});
 
 export const handleAuthHandoff = asyncHandler(
   async (req: Request, res: Response, next: NextFunction) => {
@@ -380,23 +437,16 @@ export const handleAuthHandoff = asyncHandler(
       return next(new AppError(PHP_HOSTED_LOGIN_MESSAGE, 403));
     }
 
-    // Issue your normal JWT
-    const accessToken = signAccessToken(user.id.toString());
-    const refreshToken = signRefreshToken(user.id.toString());
-
-    await prisma.user.update({
-      where: { id: user.id },
-      data: { refreshToken },
-    });
+    // Start a normal session (cookies)
+    const tokens = await issueSession(req, res, user.id);
 
     const wallets = await getSafeUserWallets(user.id);
     const userWithWallets = { ...user, wallets };
-    const { password: _, ...userWithoutPassword } = userWithWallets;
+    const { password: _, refreshToken: _rt, ...userWithoutPassword } = userWithWallets as any;
 
     return sendSuccess(res, 200, "User logged in successfully", {
       user: userWithoutPassword,
-      accessToken,
-      refreshToken,
+      ...tokens,
     });
   },
 );

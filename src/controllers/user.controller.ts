@@ -53,7 +53,7 @@ export const getAuthUser = asyncHandler(async (req: any, res: Response, next: Ne
     const sensitiveFields = [
         'password', 'emailVerificationCode', 'referralId', 'passwordResetOtp',
         'passwordResetOtpSentAt', 'rememberToken', 'withdrawalPin', 
-        'withdrawalPinResetOtp', 'withdrawalPinResetOtpSentAt', 'bvn'
+        'withdrawalPinResetOtp', 'withdrawalPinResetOtpSentAt', 'bvn', 'refreshToken'
     ];
     sensitiveFields.forEach(field => delete user[field]);
 

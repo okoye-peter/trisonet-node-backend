@@ -4,7 +4,6 @@ import { prisma } from "../config/prisma";
 import { redis } from "../utils/cache";
 import { AppError } from "../utils/AppError";
 import { ROLES, PHP_HOSTED_ROLES } from "../config/constants";
-import { signAccessToken, signRefreshToken } from "../utils/jwt";
 import { addSmsJob } from "../queue/sms.queue";
 import { addOtpEmailJob } from "../queue/mail.queue";
 import { logger } from "../utils/logger";
@@ -331,13 +330,9 @@ export const switchToAccount = async (requesterId: bigint, targetId: bigint) => 
         };
     }
 
-    const accessToken = signAccessToken(target.id.toString());
-    const refreshToken = signRefreshToken(target.id.toString());
-    await prisma.user.update({ where: { id: target.id }, data: { refreshToken } });
-
+    // The controller starts the session (sets the login cookies) for this user.
     return {
         user: toPublicAccount(target, target.id),
-        accessToken,
-        refreshToken,
+        sessionUserId: target.id,
     };
 };

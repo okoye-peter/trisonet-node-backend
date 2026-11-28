@@ -1,7 +1,7 @@
 import { Request, Response, NextFunction } from "express";
 import { asyncHandler } from "../middlewares/asyncHandler";
 import { sendSuccess } from "../utils/responseWrapper";
-import { signAccessToken, signRefreshToken } from "../utils/jwt";
+import { issueSession } from "../utils/authCookies";
 import { prisma } from "../config/prisma";
 import { getSafeUserWallets } from "../utils/prismaUtils";
 import { StoreGuestService } from "../services/store_guest.service";
@@ -12,18 +12,14 @@ export const registerStoreGuest = asyncHandler(
 
         const user = await StoreGuestService.registerGuest({ name, email, phone, password, inviteCode });
 
-        const accessToken = signAccessToken(user.id.toString());
-        const refreshToken = signRefreshToken(user.id.toString());
-
-        await prisma.user.update({ where: { id: user.id }, data: { refreshToken } });
+        const tokens = await issueSession(req, res, user.id);
 
         const wallets = await getSafeUserWallets(user.id);
-        const { password: _pw, ...userWithoutPassword } = user as any;
+        const { password: _pw, refreshToken: _rt, ...userWithoutPassword } = user as any;
 
         sendSuccess(res, 201, "Registered successfully", {
             user: { ...userWithoutPassword, wallets },
-            accessToken,
-            refreshToken,
+            ...tokens,
         });
     }
 );
