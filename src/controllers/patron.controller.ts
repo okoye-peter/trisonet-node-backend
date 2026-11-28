@@ -168,6 +168,7 @@ export const getDashboard = asyncHandler(async (req: Request, res: Response, nex
         meta: {
             totalMembers: totalMembers,
             totalPatrons,
+            maxPatrons: MAX_PATRONS_PER_GROUP,
             totalBeneficiaries,
             walletBalance: balance,
             members: {
@@ -603,6 +604,14 @@ export const createOrganizationCoPatron = asyncHandler(async (req: Request, res:
 
     if (patronGroup?.userId !== user.id) {
         return next(new AppError('Unauthorized. Only organization leader can add co-patrons', 403));
+    }
+
+    // An organization holds at most MAX_PATRONS_PER_GROUP patrons, the leader included (same rule as PHP createPatron).
+    const patronCount = await prisma.user.count({
+        where: { patronGroupId: user.patronGroupId, role: ROLES.PATRON }
+    });
+    if (patronCount >= MAX_PATRONS_PER_GROUP) {
+        return next(new AppError(`Your organization is full: you can add up to ${MAX_PATRONS_PER_GROUP - 1} patrons (${MAX_PATRONS_PER_GROUP} in total with you as leader).`, 400));
     }
 
     const existingUser = await prisma.user.findFirst({
