@@ -14,6 +14,7 @@ import { getSafeUserWallets } from "../utils/prismaUtils";
 import WalletService from "../services/wallet.service";
 import { toPhpWallClock } from "../utils/phpClock";
 import { PatronAdminLinkService } from "../services/patron_admin_link.service";
+import { hasPaidPatronActivation } from "../services/patron_activation";
 
 const PHP_HOSTED_LOGIN_MESSAGE =
   "Influencer (coordinator) and sponsor accounts log in on app.trisonet.com, not here.";
@@ -230,34 +231,22 @@ export const login = asyncHandler(
     let patronActivated = false;
     let patronPlan = null;
     if (Number(user.role) === ROLES.PATRON) {
-      const [activationPivot, plan] = await Promise.all([
-        (prisma as any).userPatronActivationPivotTable.findFirst({
-          where: { userId: user.id },
-          include: {
-            patronActivationPayment: { select: { status: true, amount: true } },
-          },
-        }),
-        (user as any).patronPlanId
-          ? (prisma as any).patronPlan.findUnique({
-              where: { id: (user as any).patronPlanId },
-            })
-          : (user as any).patronGroupId
-            ? (prisma as any).patronGroup
-                .findUnique({
-                  where: { id: (user as any).patronGroupId },
-                  include: { plan: true },
-                })
-                .then((group: any) => group?.plan || null)
-            : null,
-      ]);
+      const plan = (user as any).patronPlanId
+        ? await (prisma as any).patronPlan.findUnique({
+            where: { id: (user as any).patronPlanId },
+          })
+        : (user as any).patronGroupId
+          ? await (prisma as any).patronGroup
+              .findUnique({
+                where: { id: (user as any).patronGroupId },
+                include: { plan: true },
+              })
+              .then((group: any) => group?.plan || null)
+          : null;
       patronPlan = plan;
-      const payment = activationPivot?.patronActivationPayment;
-      const minAmount = plan?.minAmount;
 
       patronActivated =
-        (!!minAmount &&
-          payment?.status === 1 &&
-          Number(payment.amount) >= Number(minAmount)) ||
+        (await hasPaidPatronActivation(user.id, plan?.minAmount)) ||
         // The admin member account never pays a patron plan; it works through its patron links.
         (await PatronAdminLinkService.isAdminMember(user.id));
     }

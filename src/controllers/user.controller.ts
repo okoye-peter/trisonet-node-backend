@@ -13,6 +13,7 @@ import { bankAccountNameMatches } from "../utils/nameMatcher";
 import { addSmsJob, addOtpEmailJob } from '../queue';
 import StateMigrationService from '../services/state_migration.service';
 import { PatronAdminLinkService } from '../services/patron_admin_link.service';
+import { hasPaidPatronActivation } from '../services/patron_activation';
 
 export const getUserReferrals = asyncHandler(async (req: any, res: Response, next: NextFunction) => {
     const { page, limit, search } = req.query;
@@ -63,25 +64,17 @@ export const getAuthUser = asyncHandler(async (req: any, res: Response, next: Ne
     let patronPlan = null;
 
     if (Number(user.role) === ROLES.PATRON) {
-        const [activationPivot, plan] = await Promise.all([
-            (prisma as any).userPatronActivationPivotTable.findFirst({
-                where: { userId: user.id },
-                include: { patronActivationPayment: { select: { status: true, amount: true } } }
-            }),
-            user.patronPlanId
-                ? (prisma as any).patronPlan.findUnique({ where: { id: user.patronPlanId } })
-                : user.patronGroupId
-                    ? (prisma as any).patronGroup.findUnique({
-                        where: { id: user.patronGroupId },
-                        include: { plan: true }
-                    }).then((group: any) => group?.plan || null)
-                    : null,
-        ]);
+        const plan = user.patronPlanId
+            ? await (prisma as any).patronPlan.findUnique({ where: { id: user.patronPlanId } })
+            : user.patronGroupId
+                ? await (prisma as any).patronGroup.findUnique({
+                    where: { id: user.patronGroupId },
+                    include: { plan: true }
+                }).then((group: any) => group?.plan || null)
+                : null;
 
         patronPlan = plan;
-        const payment = activationPivot?.patronActivationPayment;
-        const minAmount = plan?.minAmount;
-        patronActivated = (!!minAmount && payment?.status === 1 && Number(payment.amount) >= Number(minAmount)) ||
+        patronActivated = (await hasPaidPatronActivation(user.id, plan?.minAmount)) ||
             // The admin member account never pays a patron plan; it works through its patron links.
             (await PatronAdminLinkService.isAdminMember(user.id));
     }

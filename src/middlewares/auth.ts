@@ -8,6 +8,7 @@ import { ROLES, STORE_GUEST_ALLOWED_PATH_PREFIXES } from '../config/constants';
 
 import { setAuditUser } from './auditContext';
 import { PatronAdminLinkService } from '../services/patron_admin_link.service';
+import { hasPaidPatronActivation } from '../services/patron_activation';
 
 interface JwtPayload {
     id: string;
@@ -44,15 +45,7 @@ const resolveUserFromToken = async (token: string) => {
 
     let patronActivated = false;
     if (Number(currentUser.role) === ROLES.PATRON) {
-        const activationPivot = await (prisma as any).userPatronActivationPivotTable.findFirst({
-            where: { userId: currentUser.id },
-            include: { patronActivationPayment: { select: { status: true, amount: true } } }
-        });
-        const payment = activationPivot?.patronActivationPayment;
-        const minAmount = currentUser.patronPlan?.minAmount;
-        patronActivated = (!!minAmount &&
-            payment?.status === 1 &&
-            Number(payment.amount) >= Number(minAmount)) ||
+        patronActivated = (await hasPaidPatronActivation(currentUser.id, currentUser.patronPlan?.minAmount)) ||
             // The admin member account never pays a patron plan; it works through its patron links.
             (await PatronAdminLinkService.isAdminMember(currentUser.id));
     }
