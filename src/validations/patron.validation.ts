@@ -27,6 +27,12 @@ export const creditMemberSchema = z.object({
     }),
 });
 
+export const topUpGroupSchema = z.object({
+    body: z.object({
+        amount: z.number({ error: 'amount is required' }).min(1000, 'Amount must be at least 1,000'),
+    }),
+});
+
 export const fundGroupSchema = z.object({
     body: z.object({
         amount: z.number({ error: 'amount is required' }).min(1000000, 'Amount must be at least 1,000,000'),

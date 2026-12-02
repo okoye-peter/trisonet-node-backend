@@ -8,6 +8,7 @@ import { AccountActivationService } from "./account_activation.service.js";
 import { AppError } from "../utils/AppError.js";
 import StateMigrationService from "./state_migration.service.js";
 import { PatronAdminLinkService } from "./patron_admin_link.service.js";
+import { CommissionLogService } from "./commission_log.service.js";
 
 interface UserRequestData {
     name: string;
@@ -189,8 +190,12 @@ export const createUser = async (data: UserRequestData) => {
             if (adminLink) {
                 await PatronAdminLinkService.completeRegistration(adminLink, createdUser.id, tx);
             } else {
-                await handleAdultSponsorship(createdUser.id, referral_id, tx);
-                await handlePatron(referral_id, createdUser, tx);
+                // handlePatron only when the adult path didn't handle it: running both charged the
+                // leader twice (plus the infant form fee) and paid the facilitator twice.
+                const sponsored = await handleAdultSponsorship(createdUser.id, referral_id, tx);
+                if (!sponsored) {
+                    await handlePatron(referral_id, createdUser, tx);
+                }
             }
 
             return createdUser;
@@ -205,6 +210,15 @@ export const createUser = async (data: UserRequestData) => {
     return user;
 }
 
+/**
+ * A deactivated patron (e.g. a patron facilitator their leader deactivated) can't register customers on
+ * the leader's wallet. Throwing rolls the whole signup back with this message. Mirrors PHP UserService.
+ */
+export const DEACTIVATED_PATRON_LINK_ERROR = 'This registration link has been deactivated. Please contact the patron who shared it.';
+const assertPatronLinkActive = (patron: { isDeactivated?: boolean | null }) => {
+    if (patron.isDeactivated) throw new Error(DEACTIVATED_PATRON_LINK_ERROR);
+};
+
 /** Patron-referred signups use the house account as referrer, same as PHP. */
 const houseReferral = async () => {
     const house = await prisma.user.findFirst({
@@ -214,67 +228,78 @@ const houseReferral = async () => {
     return { referralId: house?.id ?? null, influencerId: null, influencerPromoPeriodId: null };
 };
 
-const handleAdultSponsorship = async (userId: bigint, username: string, tx: Prisma.TransactionClient) => {
-    username = username.trim();
+const ADULT_SPONSORSHIP_PROCESSED_VIA = 'adult_sponsorship_registration';
+
+/**
+ * An adult customer registering through a patron's (leader's or facilitator's) username link.
+ * The top-level patron's patronage wallet pays the activation fee once, the customer is recorded under
+ * the top-level patron and activated, and a patron facilitator who brought them earns the commission once.
+ *
+ * Returns true when it handled the signup, so the caller must NOT also run handlePatron: that used to
+ * charge the leader a second fee (plus the infant form fee) and pay the facilitator twice. Throws when the
+ * patron can't cover the fee, which rolls the registration back. Mirrors UserService::handleAdultSponsorship in PHP.
+ */
+export const handleAdultSponsorship = async (userId: bigint, username: string | null | undefined, tx: Prisma.TransactionClient): Promise<boolean> => {
+    username = (username ?? '').trim();
 
     const user = await tx.user.findUnique({ where: { id: userId } });
-    if (!user || user.role !== ROLES.CUSTOMER || user.isInfant || !username) return;
+    if (!user || user.role !== ROLES.CUSTOMER || user.isInfant || !username) return false;
 
     const patron = await tx.user.findFirst({
         where: { username, role: ROLES.PATRON },
-        include: { wallets: true },
+        select: { id: true, patronId: true, isDeactivated: true },
     });
 
-    if (!patron) return;
+    if (!patron) return false;
+    assertPatronLinkActive(patron);
 
-    // Use patron.patronId if available, otherwise fallback to patron.id (matching `$patron->patron_id ?? $patron->id`)
-    const targetPatronId = patron.patronId || patron.id;
+    // The top-level patron pays (matching `$patron->patron_id ?? $patron->id`)
+    const payerId = patron.patronId || patron.id;
 
-    // Find patronage wallet for this target patron
-    const wallet = await tx.wallet.findFirst({
-        where: {
-            type: WalletType.patronage,
-            userId: targetPatronId,
-        },
-    });
-
-    if (!wallet) return;
-
-    const gkwthSalePriceStr = await tx.setting.findUnique({
-        where: { key: 'gkwth_sale_price' },
-    });
+    const gkwthSalePriceStr = await tx.setting.findUnique({ where: { key: 'gkwth_sale_price' } });
     const activationFee = gkwthSalePriceStr ? parseFloat(gkwthSalePriceStr.value) : 0;
 
-    if (wallet.amount > activationFee) {
-        // Update user's patron_id
-        await tx.user.update({
-            where: { id: user.id },
-            data: { patronId: patron.id },
+    // Conditional decrement so concurrent signups can't overdraw the wallet; >= so an exact balance pays one more
+    const charged = await tx.wallet.updateMany({
+        where: { userId: payerId, type: WalletType.patronage, amount: { gte: activationFee } },
+        data: { amount: { decrement: activationFee } },
+    });
+    if (charged.count === 0) {
+        throw new Error('The selected patron has insufficient funds, please contact them to fund their patronage wallet to proceed with registration');
+    }
+
+    // Recorded under the top-level patron (no upline), so the activation-time patron block logs "skipped"
+    // and the facilitator commission below is the only one paid.
+    await tx.user.update({ where: { id: user.id }, data: { patronId: payerId } });
+
+    await AccountActivationService.activateUserAccountOptimized(user.id, { tx, source: ADULT_SPONSORSHIP_PROCESSED_VIA });
+
+    if (patron.patronId) {
+        const commissionPriceStr = await tx.setting.findUnique({ where: { key: 'commission_price' } });
+        const commission = commissionPriceStr ? parseFloat(commissionPriceStr.value) : 0;
+
+        const credited = await tx.wallet.updateMany({
+            where: { userId: patron.id, type: WalletType.direct },
+            data: { amount: { increment: commission } },
         });
 
-        await AccountActivationService.activateUserAccountOptimized(user.id, { tx });
-
-        // Deduct from wallet
-        await tx.wallet.update({
-            where: { id: wallet.id },
-            data: { amount: { decrement: activationFee } },
-        });
-
-        if (patron.patronId) {
-            const commissionPriceStr = await tx.setting.findUnique({
-                where: { key: 'commission_price' },
-            });
-            const commission = commissionPriceStr ? parseFloat(commissionPriceStr.value) : 0;
-
-            const directWallet = patron.wallets.find((w: any) => w.type === WalletType.direct);
-            if (directWallet) {
-                await tx.wallet.update({
-                    where: { id: directWallet.id },
-                    data: { amount: { increment: commission } },
-                });
-            }
+        const log = {
+            recipientId: patron.id,
+            sourceUserId: user.id,
+            type: 'patron' as const,
+            amount: commission,
+            walletType: WalletType.direct,
+            processedVia: ADULT_SPONSORSHIP_PROCESSED_VIA,
+            tx,
+        };
+        if (credited.count > 0) {
+            await CommissionLogService.success({ ...log, reason: 'Patron facilitator who brought the customer - commission paid at registration' });
+        } else {
+            await CommissionLogService.failed({ ...log, reason: 'No direct wallet exists for this patron facilitator to credit' });
         }
     }
+
+    return true;
 }
 
 export const handlePatron = async (patronId: string | null | undefined, user: Pick<User, 'id' | 'sponsorId'>, tx: Prisma.TransactionClient): Promise<void> => {
@@ -286,6 +311,7 @@ export const handlePatron = async (patronId: string | null | undefined, user: Pi
     });
 
     if (!patron) return;
+    assertPatronLinkActive(patron);
 
     // If the patron belongs to a parent patron, use the parent for the wallet deduction
     if (patron.patronId) {

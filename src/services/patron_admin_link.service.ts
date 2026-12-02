@@ -8,11 +8,12 @@ import { AppError } from "../utils/AppError.js";
 import { toPhpWallClock } from "../utils/phpClock.js";
 
 /**
- * Admin acts as a member patron under every patron leader and patron group, from one account.
+ * Admin acts as a member patron under every top-level patron, from one account.
  *
- * Each leader/group gets a registration link (patron_admin_links.code). A customer who registers
- * through it is paid for from that patron's patronage wallet (gkwth_sale_price), recorded under
- * that patron (users.patron_id), and the admin account's direct wallet earns commission_price.
+ * Each top-level patron (individual patron, organization leader or co-patron) gets a registration
+ * link (patron_admin_links.code). A customer who registers through it is paid for from that patron's
+ * own patronage wallet (gkwth_sale_price), recorded under that patron (users.patron_id), and the
+ * admin account's direct wallet earns commission_price. The organization balance is never used.
  *
  * Mirrors app/Services/PatronAdminLinkService.php in the PHP app - keep both in sync.
  */
@@ -24,7 +25,7 @@ export const ADMIN_LINK_PROCESSED_VIA = 'patron_admin_link_registration';
 type Client = Prisma.TransactionClient | typeof prisma;
 
 const linkInclude = {
-    leader: { select: { id: true, name: true, email: true } },
+    leader: { select: { id: true, name: true, email: true, patronGroup: { select: { id: true, name: true, userId: true } } } },
     patronGroup: { select: { id: true, name: true, owner: { select: { id: true, name: true, email: true } } } },
 } as const;
 
@@ -42,8 +43,27 @@ async function numberSetting(key: string, client: Client = prisma): Promise<numb
     return row ? parseFloat(row.value) || 0 : 0;
 }
 
+/**
+ * The patron whose patronage wallet pays for registrations through this link. Links are per patron;
+ * the group fallback only covers an old organization link left disabled by convertGroupLinks().
+ */
 function payingPatron(link: LinkWithPatron) {
     return link.patronLeaderId ? link.leader : link.patronGroup?.owner ?? null;
+}
+
+/** individual | leader | co-patron, plus the organization the patron belongs to. Mirrors PatronAdminLink::kind(). */
+function describeLink(link: LinkWithPatron) {
+    if (!link.patronLeaderId) {
+        return { type: 'organization' as const, name: link.patronGroup?.name ?? `Group #${link.patronGroupId}`, organization: link.patronGroup?.name ?? null };
+    }
+    const group = link.leader?.patronGroup ?? null;
+    const name = link.leader?.name ?? `Patron #${link.patronLeaderId}`;
+    if (!group) return { type: 'individual' as const, name, organization: null };
+    return {
+        type: String(group.userId) === String(link.patronLeaderId) ? 'leader' as const : 'co-patron' as const,
+        name,
+        organization: group.name || `Group #${group.id}`,
+    };
 }
 
 function newCode(): string {
@@ -100,9 +120,44 @@ export class PatronAdminLinkService {
         return Math.max(0, Math.floor(balance / fee));
     }
 
-    /** Customers charged to this patron's patronage wallet so far (admin-link and the patron's own). */
-    static chargedCount(patronId: bigint, client: Client = prisma): Promise<number> {
-        return client.user.count({ where: { patronId } });
+    /**
+     * Customers charged to this patron's patronage wallet so far: admin-link signups, the patron's own,
+     * and their member patrons' (a member patron's signups are paid from the patron's wallet even when
+     * the customer is recorded under the member). Member patron accounts themselves aren't counted.
+     * Mirrors PatronAdminLinkService::chargedCount() in PHP.
+     */
+    static async chargedCount(patronId: bigint, client: Client = prisma): Promise<number> {
+        return (await this.chargedCounts([patronId], client)).get(patronId.toString()) ?? 0;
+    }
+
+    /** chargedCount() for many paying patrons at once, keyed by patron id string. */
+    static async chargedCounts(patronIds: bigint[], client: Client = prisma): Promise<Map<string, number>> {
+        const ids = [...new Set(patronIds.map(String))].map(BigInt);
+        const counts = new Map(ids.map(id => [id.toString(), 0]));
+        if (ids.length === 0) return counts;
+
+        const [direct, viaMembers] = await Promise.all([
+            client.user.groupBy({
+                by: ['patronId'],
+                where: { role: ROLES.CUSTOMER, patronId: { in: ids } },
+                _count: { _all: true },
+            }),
+            client.$queryRaw<{ payer: bigint; n: bigint }[]>`
+                SELECT m.patron_id AS payer, COUNT(*) AS n
+                FROM users c JOIN users m ON m.id = c.patron_id
+                WHERE c.role = ${ROLES.CUSTOMER} AND m.role = ${ROLES.PATRON} AND m.patron_id IN (${Prisma.join(ids)})
+                GROUP BY m.patron_id`,
+        ]);
+
+        for (const row of direct) {
+            const key = String(row.patronId);
+            counts.set(key, (counts.get(key) ?? 0) + row._count._all);
+        }
+        for (const row of viaMembers) {
+            const key = String(row.payer);
+            counts.set(key, (counts.get(key) ?? 0) + Number(row.n));
+        }
+        return counts;
     }
 
     /**
@@ -163,38 +218,75 @@ export class PatronAdminLinkService {
     }
 
     /**
-     * Creates any missing links: one per patron group that has an owner, and one per individual
-     * top-level patron (no upline, no group). The admin account itself never gets a link.
+     * Creates any missing links: one per top-level patron (no upline), whether they're an individual
+     * patron, an organization leader or a co-patron. Each link is paid from that patron's own patronage
+     * wallet. The organization balance is never used: the leader credits patronage wallets from it.
+     * The admin account itself never gets a link. Mirrors PatronAdminLinkService::sync() in PHP.
      */
     static async sync(): Promise<number> {
         const adminId = await this.adminMemberId();
-        const existing = await prisma.patronAdminLink.findMany({ select: { patronLeaderId: true, patronGroupId: true } });
-        const linkedGroups = new Set(existing.map(l => l.patronGroupId?.toString()).filter(Boolean));
-        const linkedLeaders = new Set(existing.map(l => l.patronLeaderId?.toString()).filter(Boolean));
+        await this.convertGroupLinks(adminId);
 
-        const [groups, leaders] = await Promise.all([
-            prisma.patronGroup.findMany({ where: { userId: { not: null } }, select: { id: true } }),
-            prisma.user.findMany({
-                where: { role: ROLES.PATRON, patronId: null, patronGroupId: null, ...(adminId ? { id: { not: adminId } } : {}) },
-                select: { id: true },
-            }),
-        ]);
+        const existing = await prisma.patronAdminLink.findMany({ where: { patronLeaderId: { not: null } }, select: { patronLeaderId: true } });
+        const linkedLeaders = new Set(existing.map(l => l.patronLeaderId!.toString()));
 
-        const data = [
-            ...groups.filter(g => !linkedGroups.has(g.id.toString())).map(g => ({ code: newCode(), patronGroupId: g.id })),
-            ...leaders.filter(u => !linkedLeaders.has(u.id.toString())).map(u => ({ code: newCode(), patronLeaderId: u.id })),
-        ];
+        const leaders = await prisma.user.findMany({
+            where: { role: ROLES.PATRON, patronId: null, ...(adminId ? { id: { not: adminId } } : {}) },
+            select: { id: true },
+        });
 
+        const data = leaders.filter(u => !linkedLeaders.has(u.id.toString())).map(u => ({ code: newCode(), patronLeaderId: u.id }));
         if (data.length === 0) return 0;
         const result = await prisma.patronAdminLink.createMany({ data, skipDuplicates: true });
         return result.count;
     }
 
-    /** The link whose admin member row a patron sees (their own, or their group's). */
-    static async linkForPatron(patron: { id: bigint; patronId: bigint | null; patronGroupId: bigint | null }) {
-        if (patron.patronGroupId) {
-            return prisma.patronAdminLink.findUnique({ where: { patronGroupId: patron.patronGroupId }, include: linkInclude });
+    /**
+     * Links used to be one per organization, paid by its leader. Each becomes the leader's own link,
+     * keeping its code (links already shared keep working) and its round, since the payer is the same.
+     *
+     * If the leader already has a link of their own, two links on one wallet would give the admin two
+     * halves, so only one survives: the leader's link is dropped when it was never used, otherwise
+     * the organization link is disabled. Mirrors convertGroupLinks() in PHP.
+     */
+    private static async convertGroupLinks(adminId: bigint | null): Promise<void> {
+        const groupLinks = await prisma.patronAdminLink.findMany({
+            where: { patronGroupId: { not: null }, patronLeaderId: null },
+            select: { id: true, patronGroup: { select: { userId: true } } },
+        });
+
+        for (const link of groupLinks) {
+            const ownerId = link.patronGroup?.userId;
+            if (!ownerId || (adminId !== null && ownerId === adminId)) continue;
+
+            await prisma.$transaction(async (tx) => {
+                const own = await tx.patronAdminLink.findUnique({ where: { patronLeaderId: ownerId }, select: { id: true } });
+                if (own) {
+                    // PHP writes the id as a number, Node as a string: compare the unquoted value
+                    let used = false;
+                    if (adminId !== null) {
+                        const rows = await tx.$queryRaw<{ n: bigint }[]>`
+                            SELECT COUNT(*) AS n FROM commission_logs
+                            WHERE recipient_id = ${adminId} AND processed_via = ${ADMIN_LINK_PROCESSED_VIA}
+                              AND JSON_UNQUOTE(JSON_EXTRACT(metadata, '$.patron_admin_link_id')) = ${own.id.toString()}`;
+                        used = Number(rows[0]?.n ?? 0) > 0;
+                    }
+                    if (used) {
+                        await tx.patronAdminLink.update({ where: { id: link.id }, data: { status: false } });
+                        return;
+                    }
+                    await tx.patronAdminLink.delete({ where: { id: own.id } });
+                }
+                await tx.patronAdminLink.update({ where: { id: link.id }, data: { patronLeaderId: ownerId, patronGroupId: null } });
+            });
         }
+    }
+
+    /**
+     * The link whose admin member row a patron sees: their own (individual patron, organization leader or
+     * co-patron), or their upline's for a member patron, since that's the wallet their signups are paid from.
+     */
+    static async linkForPatron(patron: { id: bigint; patronId: bigint | null }) {
         return prisma.patronAdminLink.findUnique({ where: { patronLeaderId: patron.patronId ?? patron.id }, include: linkInclude });
     }
 
@@ -271,6 +363,8 @@ export class PatronAdminLinkService {
 
         await AccountActivationService.activateUserAccountOptimized(userId, { tx, source: ADMIN_LINK_PROCESSED_VIA });
 
+        const payerGroupId = (await tx.user.findUnique({ where: { id: resolved.payingPatronId }, select: { patronGroupId: true } }))?.patronGroupId ?? null;
+
         const log = {
             recipientId: adminId,
             sourceUserId: userId,
@@ -281,7 +375,8 @@ export class PatronAdminLinkService {
             metadata: {
                 patron_admin_link_id: resolved.linkId.toString(),
                 patron_leader_id: resolved.patronLeaderId?.toString() ?? null,
-                patron_group_id: resolved.patronGroupId?.toString() ?? null,
+                // the paying patron's organization, if any (links are per patron now)
+                patron_group_id: (resolved.patronGroupId ?? payerGroupId)?.toString() ?? null,
                 paying_patron_id: resolved.payingPatronId.toString(),
                 patronage_fee: fee,
             },
@@ -314,9 +409,9 @@ export class PatronAdminLinkService {
 
         const payerIds = [...new Set(links.map(l => payingPatron(l)?.id).filter((id): id is bigint => !!id))];
 
-        const [wallets, chargedGroups, logs] = await Promise.all([
+        const [wallets, charged, logs] = await Promise.all([
             prisma.wallet.findMany({ where: { userId: { in: payerIds }, type: WalletType.patronage }, select: { userId: true, amount: true } }),
-            prisma.user.groupBy({ by: ['patronId'], where: { patronId: { in: payerIds } }, _count: { _all: true } }),
+            this.chargedCounts(payerIds),
             adminId
                 ? prisma.commissionLog.findMany({
                     where: { recipientId: adminId, processedVia: ADMIN_LINK_PROCESSED_VIA, status: 'success' },
@@ -335,7 +430,6 @@ export class PatronAdminLinkService {
             stats.set(linkId, entry);
         }
 
-        const charged = new Map(chargedGroups.map(g => [String(g.patronId), g._count._all]));
         const noRound: RoundState = { adminSlots: 0, membersRemaining: 0, status: 'needs_funding', walletSlots: 0, roundSlots: null, adminQuota: 0, adminUsed: 0 };
 
         const rows = await Promise.all(links.map(async link => {
@@ -345,12 +439,14 @@ export class PatronAdminLinkService {
             const round = patron
                 ? await this.roundState(link, patron.id, balance, fee, { charged: charged.get(patron.id.toString()) ?? 0 })
                 : noRound;
+            const { type, name, organization } = describeLink(link);
             return {
                 id: link.id.toString(),
                 code: link.code,
                 active: link.status,
-                type: link.patronGroupId ? 'group' : 'individual',
-                name: link.patronGroupId ? link.patronGroup?.name ?? `Group #${link.patronGroupId}` : link.leader?.name ?? `Patron #${link.patronLeaderId}`,
+                type,
+                name,
+                organization,
                 patron: patron ? { id: patron.id.toString(), name: patron.name, email: patron.email } : null,
                 patronageBalance: balance,
                 // the admin's remaining share this round, not the whole wallet

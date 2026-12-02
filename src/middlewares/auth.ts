@@ -8,7 +8,7 @@ import { ROLES, STORE_GUEST_ALLOWED_PATH_PREFIXES } from '../config/constants';
 
 import { setAuditUser } from './auditContext';
 import { PatronAdminLinkService } from '../services/patron_admin_link.service';
-import { hasPaidPatronActivation } from '../services/patron_activation';
+import { hasPaidPatronActivation, getGroupPatronStatus, type GroupPatronStatus } from '../services/patron_activation';
 import { ACCESS_COOKIE, REFRESH_COOKIE, isSocketToken } from '../utils/authCookies';
 
 interface JwtPayload {
@@ -45,20 +45,25 @@ const resolveUserFromToken = async (token: string) => {
         getSafeUserWallets(userId)
     ]);
 
-    if (!currentUser || currentUser.deletedAt) {
+    // A deactivated patron (facilitator deactivated by their leader) is signed out of any open session.
+    if (!currentUser || currentUser.deletedAt || (Number(currentUser.role) === ROLES.PATRON && currentUser.isDeactivated)) {
         return null;
     }
     // Never let the stored refresh token travel with req.user: handlers spread it into responses.
     delete currentUser.refreshToken;
 
     let patronActivated = false;
+    let groupStatus: GroupPatronStatus = { isGroupPatron: false, isOrganizationLeader: false, organizationFunded: false };
     if (Number(currentUser.role) === ROLES.PATRON) {
+        groupStatus = await getGroupPatronStatus(currentUser);
         patronActivated = (await hasPaidPatronActivation(currentUser.id, currentUser.patronPlan?.minAmount)) ||
+            // Group patrons are activated by their organization being funded, not by a payment of their own.
+            groupStatus.organizationFunded ||
             // The admin member account never pays a patron plan; it works through its patron links.
             (await PatronAdminLinkService.isAdminMember(currentUser.id));
     }
 
-    return { ...currentUser, wallets, patronActivated };
+    return { ...currentUser, wallets, patronActivated, isGroupPatron: groupStatus.isGroupPatron, isOrganizationLeader: groupStatus.isOrganizationLeader };
 };
 
 export const protect = asyncHandler(async (req: Request, res: Response, next: NextFunction) => {

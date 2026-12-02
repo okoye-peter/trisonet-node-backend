@@ -16,6 +16,9 @@ router.use(restrictTo(ROLES.PATRON));
 router.get('/dashboard', patronController.getDashboard);
 router.get('/plans', patronController.getPlans);
 router.get('/members', patronController.getMembers);
+// Patron facilitators (members): the leader can deactivate/reactivate or delete their own
+router.patch('/members/:id/status', patronController.setFacilitatorStatus);
+router.delete('/members/:id', patronController.deleteFacilitator);
 router.get('/group-members', patronController.getGroupMembers);
 router.get('/beneficiaries', patronController.getBeneficiaries);
 router.get('/transactions', patronController.getTransactionsHistory);
@@ -28,6 +31,12 @@ router.post(
     '/create-group',
     validate(patronValidation.createGroupSchema),
     patronController.createGroup
+);
+
+router.post(
+    '/top-up-group',
+    validate(patronValidation.topUpGroupSchema),
+    patronController.topUpGroup
 );
 
 router.post(

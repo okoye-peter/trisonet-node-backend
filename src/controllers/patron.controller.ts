@@ -29,6 +29,9 @@ export const getDashboard = asyncHandler(async (req: Request, res: Response, nex
     const page = Number(req.query.page) || 1;
     const limit = 10;
     const skip = (page - 1) * limit;
+    // The activity log pages on its own (txPage) so paging it doesn't also page the members list.
+    const txPage = Number(req.query.txPage) || page;
+    const txSkip = (txPage - 1) * limit;
 
     let isFunded = false;
     let minRequirement = 0;
@@ -89,25 +92,27 @@ export const getDashboard = asyncHandler(async (req: Request, res: Response, nex
                         user: { select: { id: true, name: true } },
                         wallet: { select: { id: true, user: { select: { id: true, name: true } } } }
                     },
-                    orderBy: { createdAt: 'desc' },
-                    skip,
+                    orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+                    skip: txSkip,
                     take: limit,
                 }),
-                prisma.patronGroupTransaction.count({ where: { patronGroupId: patronGroup.id } })
+                // Same filter as the list, or pending/failed attempts inflate the page count.
+                prisma.patronGroupTransaction.count({ where: { patronGroupId: patronGroup.id, status: 'success' } })
             ]);
         }
     }
 
-    // Get members (patrons directly recruited by this user)
+    // Get members / patron facilitators (patrons directly recruited by this user); deleted ones are hidden
     const [members, totalMembers] = await Promise.all([
         prisma.user.findMany({
-            where: { patronId: user.id, role: ROLES.PATRON },
+            where: { patronId: user.id, role: ROLES.PATRON, deletedAt: null },
             select: {
                 id: true,
                 name: true,
                 email: true,
                 phone: true,
                 patronId: true,
+                isDeactivated: true,
                 createdAt: true,
                 _count: {
                     select: { patronees: true } // Beneficiaries
@@ -117,7 +122,7 @@ export const getDashboard = asyncHandler(async (req: Request, res: Response, nex
             skip,
             take: limit,
         }),
-        prisma.user.count({ where: { patronId: user.id, role: ROLES.PATRON } })
+        prisma.user.count({ where: { patronId: user.id, role: ROLES.PATRON, deletedAt: null } })
     ]);
 
     // Get co-patrons (users in the same group with no patronId, excluding current user)
@@ -181,7 +186,7 @@ export const getDashboard = asyncHandler(async (req: Request, res: Response, nex
             },
             transactions: {
                 total: totalTransactions,
-                page,
+                page: txPage,
                 totalPages: Math.ceil(totalTransactions / limit)
             }
         }
@@ -201,8 +206,9 @@ export const getMembers = asyncHandler(async (req: Request, res: Response, next:
     const skip = (page - 1) * limit;
 
     const where: any = {
-        patronId: user.id, // Members are those directly recruited by the user
+        patronId: user.id, // Members (patron facilitators) are those directly recruited by the user
         role: ROLES.PATRON,
+        deletedAt: null,
     };
 
     if (search) {
@@ -263,10 +269,11 @@ export const getGroupMembers = asyncHandler(async (req: Request, res: Response, 
         });
     }
 
+    // Includes the leader: group patrons can't fund their own patronage wallet, so the leader credits
+    // themselves from the organization balance too (used by the Credit Member modal).
     const where: any = {
         patronGroupId: user.patronGroupId,
         role: ROLES.PATRON,
-        id: { not: user.id },
     };
 
     if (search) {
@@ -509,12 +516,91 @@ export const createGroup = asyncHandler(async (req: Request, res: Response, next
                 subtotal: amount,
                 charge: charge,
                 reference: reference,
-                expires_at: paymentData.expires_at
+                expires_at: paymentData.expires_at,
+                // FundOrganizationModal reads the bank details from here
+                account_detail: {
+                    bank_name: paymentData.bank_name,
+                    account_name: paymentData.account_name,
+                    account_number: paymentData.virtual_account,
+                    expiry_date: paymentData.expires_at,
+                }
             }
         };
     });
 
     return sendSuccess(res, 201, 'Organization created. Please fund to activate.', response);
+});
+
+/**
+ * Top up an already funded organization's balance.
+ *
+ * Only the organization owner can do this. It creates a pending group credit with a PG_FUND reference and
+ * a Paga virtual account; the existing Paga webhook (processPatronGroupFunding) marks it successful once the
+ * transfer lands, which adds it to the organization balance. The plan is left unchanged.
+ */
+export const topUpGroup = asyncHandler(async (req: Request, res: Response, next: NextFunction) => {
+    const user = (req as any).user;
+    const amount = Number(req.body.amount);
+
+    if (user.role !== ROLES.PATRON || !user.patronGroupId) {
+        return next(new AppError('You need an organization to top up.', 403));
+    }
+
+    const group = await prisma.patronGroup.findUnique({ where: { id: user.patronGroupId } });
+
+    if (!group || group.userId !== user.id) {
+        return next(new AppError('Only the organization leader can top up the organization balance.', 403));
+    }
+
+    // PHP-created organizations have a NULL type, so only an explicit 'individual' is excluded.
+    if (group.type === 'individual') {
+        return next(new AppError('Only group organizations have an organization balance to top up.', 400));
+    }
+
+    const activated = await prisma.patronGroupTransaction.findFirst({
+        where: { patronGroupId: group.id, type: 'credit', status: 'success' }
+    });
+
+    if (!activated) {
+        return next(new AppError('Complete your organization activation funding before topping up.', 400));
+    }
+
+    const paga = new PagaService();
+    const charge = paga.calculateCharge(amount);
+    const totalAmount = amount + charge;
+    const reference = paga.generateReference('PG_FUND'); // PG_FUND prefix routes the webhook to processPatronGroupFunding
+
+    const result = await paga.generateVirtualAccount(totalAmount, group.name || user.name, user.phone || '', reference, user.email);
+
+    if (!result.success) {
+        return next(new AppError(result.error || 'Failed to generate payment details. Please try again.', 500));
+    }
+
+    await prisma.patronGroupTransaction.create({
+        data: {
+            patronGroupId: group.id,
+            userId: user.id,
+            amount,
+            charge,
+            reference,
+            type: 'credit',
+            status: 'pending',
+            description: 'Organization top-up'
+        }
+    });
+
+    return sendSuccess(res, 201, 'Top-up initiated. Transfer the amount to the account below.', {
+        reference,
+        amount: totalAmount,
+        subtotal: amount,
+        charge,
+        account_detail: {
+            bank_name: result.data.bank_name,
+            account_name: result.data.account_name,
+            account_number: result.data.virtual_account,
+            expiry_date: result.data.expires_at,
+        }
+    });
 });
 
 /**
@@ -589,13 +675,79 @@ export const addMember = asyncHandler(async (req: Request, res: Response, next: 
     });
 });
 
+/** A patron facilitator (member patron) recruited by the logged-in patron, or null. */
+const findOwnFacilitator = async (leaderId: bigint, facilitatorId: string) => {
+    let id: bigint;
+    try { id = BigInt(facilitatorId); } catch { return null; }
+    return prisma.user.findFirst({
+        where: { id, patronId: leaderId, role: ROLES.PATRON, deletedAt: null },
+        select: { id: true, name: true, isDeactivated: true },
+    });
+};
+
+/**
+ * Deactivate or reactivate a patron facilitator. A deactivated facilitator can't log in (open sessions end
+ * on their next request) and their referral link can't register customers on the leader's wallet.
+ * Uses users.is_deactivated, the same suspension flag the PHP admin uses.
+ */
+export const setFacilitatorStatus = asyncHandler(async (req: Request, res: Response, next: NextFunction) => {
+    const user = (req as any).user;
+    const facilitator = await findOwnFacilitator(user.id, req.params.id as string);
+    if (!facilitator) {
+        return next(new AppError('Patron facilitator not found', 404));
+    }
+
+    const deactivate = !req.body.active;
+    await prisma.user.update({
+        where: { id: facilitator.id },
+        // clearing the refresh token ends their session straight away instead of at token expiry
+        data: deactivate ? { isDeactivated: true, refreshToken: null } : { isDeactivated: false },
+    });
+
+    return sendSuccess(res, 200, deactivate
+        ? `${facilitator.name} has been deactivated. They can no longer log in or register customers.`
+        : `${facilitator.name} has been reactivated.`, { id: facilitator.id, isDeactivated: deactivate });
+});
+
+/**
+ * Delete a patron facilitator (soft delete, like every other account deletion). Customers they brought in
+ * stay in the leader's network. Refused while they still have commission in their wallet, so nobody's
+ * money disappears: they withdraw first, or the leader deactivates them instead.
+ */
+export const deleteFacilitator = asyncHandler(async (req: Request, res: Response, next: NextFunction) => {
+    const user = (req as any).user;
+    const facilitator = await findOwnFacilitator(user.id, req.params.id as string);
+    if (!facilitator) {
+        return next(new AppError('Patron facilitator not found', 404));
+    }
+
+    const balances = await prisma.wallet.findMany({
+        where: { userId: facilitator.id, amount: { gt: 0 } },
+        select: { type: true, amount: true },
+    });
+    if (balances.length > 0) {
+        const total = balances.reduce((sum, w) => sum + Number(w.amount), 0);
+        return next(new AppError(
+            `${facilitator.name} still has ₦${total.toLocaleString()} in their wallet. Ask them to withdraw it first, or deactivate them instead.`,
+            400,
+        ));
+    }
+
+    await prisma.user.update({
+        where: { id: facilitator.id },
+        data: { deletedAt: new Date(), isDeactivated: true, refreshToken: null },
+    });
+
+    return sendSuccess(res, 200, `${facilitator.name} has been deleted.`, { id: facilitator.id });
+});
+
 export const createOrganizationCoPatron = asyncHandler(async (req: Request, res: Response, next: NextFunction) => {
     const user = (req as any).user;
     const { name, email, phone, password: providedPassword } = req.body;
 
     // Only top-level patrons (those without a patronId) can add members
     if (user.role !== ROLES.PATRON || !user.patronGroupId) {
-        return next(new AppError('Unauthorized. Only patron organization leader can add co-patrons', 403));
+        return next(new AppError('Unauthorized. Only patron organization leader can add sub-patrons', 403));
     }
 
     const patronGroup = await prisma.patronGroup.findUnique({
@@ -603,7 +755,7 @@ export const createOrganizationCoPatron = asyncHandler(async (req: Request, res:
     });
 
     if (patronGroup?.userId !== user.id) {
-        return next(new AppError('Unauthorized. Only organization leader can add co-patrons', 403));
+        return next(new AppError('Unauthorized. Only organization leader can add sub-patrons', 403));
     }
 
     // An organization holds at most MAX_PATRONS_PER_GROUP patrons, the leader included (same rule as PHP createPatron).
@@ -663,7 +815,7 @@ export const createOrganizationCoPatron = asyncHandler(async (req: Request, res:
             email,
             name,
             password,
-            `You've been added as a co-patron to ${patronGroup?.name || 'your organization'} on Trisonet. You now have full leadership access to help manage members, funds, and growth alongside the rest of your team. Use the credentials below to log in and get started.`
+            `You've been added as a sub-patron to ${patronGroup?.name || 'your organization'} on Trisonet. You now have full leadership access to help manage members, funds, and growth alongside the rest of your team. Use the credentials below to log in and get started.`
         );
     }
 
@@ -718,7 +870,7 @@ export const creditMember = asyncHandler(async (req: Request, res: Response, nex
     });
 
     if (!member) {
-        return next(new AppError('Patron member not found in your organization', 404));
+        return next(new AppError('Sub-patron not found in your organization', 404));
     }
 
     const transaction = await prisma.$transaction(async (tx) => {
@@ -761,7 +913,8 @@ export const creditMember = asyncHandler(async (req: Request, res: Response, nex
 });
 
 /**
- * Initiate patronage wallet funding
+ * Initiate patronage wallet funding (individual patrons). For a group leader this funds the organization
+ * balance instead; other group patrons are refused.
  */
 export const initiateFunding = asyncHandler(async (req: Request, res: Response, next: NextFunction) => {
     const user = (req as any).user;
@@ -776,6 +929,49 @@ export const initiateFunding = asyncHandler(async (req: Request, res: Response, 
 
     const serviceCharge = isDev ? 0 : 50000;
     const totalAmount = isDev ? 100 : (amount + serviceCharge);
+
+    // Group patrons never fund their own patronage wallet: the leader funds the organization balance and
+    // credits patronage wallets from it, so organization members keep contributing through the organization.
+    if (user.isGroupPatron) {
+        if (!user.isOrganizationLeader) {
+            return next(new AppError("As a sub-patron in an organization you can't fund your patronage wallet yourself. Your organization leader credits it from the organization balance.", 403));
+        }
+
+        const group = await prisma.patronGroup.findUnique({ where: { id: user.patronGroupId }, select: { id: true, name: true } });
+        if (!group) {
+            return next(new AppError('Organization not found', 404));
+        }
+
+        const reference = pagaService.generateReference('PG_FUND'); // PG_FUND routes the webhook to processPatronGroupFunding
+        const va = await pagaService.generateVirtualAccount(totalAmount, group.name || user.name, user.phone || '', reference, user.email);
+        if (!va.success) {
+            return next(new AppError(va.error || 'Failed to generate payment details. Please try again.', 500));
+        }
+
+        await prisma.patronGroupTransaction.create({
+            data: {
+                patronGroupId: group.id,
+                userId: user.id,
+                amount: isDev ? totalAmount : amount, // only the principal lands in the organization balance
+                charge: serviceCharge,
+                reference,
+                type: 'credit',
+                status: 'pending',
+                description: 'Organization funding'
+            }
+        });
+
+        return sendSuccess(res, 200, 'Funding initiated', {
+            reference,
+            amount: totalAmount,
+            account_detail: {
+                account_name: va.data.account_name,
+                bank_name: va.data.bank_name,
+                account_number: va.data.virtual_account,
+                expiry_date: va.data.expires_at,
+            }
+        });
+    }
 
     const paymentService = new PaymentService();
     const result = await paymentService.initiatePatronageWalletFunding(BigInt(user.id), totalAmount, user);
@@ -797,6 +993,17 @@ export const initiateFunding = asyncHandler(async (req: Request, res: Response, 
  */
 export const checkFundingStatus = asyncHandler(async (req: Request, res: Response, next: NextFunction) => {
     const reference = req.params.reference as string;
+
+    // Organization payments (activation and top-up) are tracked on the group transaction itself, not in
+    // manually_fundings, so report that row's real status instead of treating "no manual record" as paid.
+    if (reference.startsWith('PG_FUND')) {
+        const groupTx = await prisma.patronGroupTransaction.findFirst({
+            where: { reference, type: 'credit' },
+            select: { status: true }
+        });
+        const status = groupTx?.status === 'success' ? 'success' : groupTx?.status === 'failed' ? 'failed' : 'pending';
+        return sendSuccess(res, 200, 'Transaction status checked', { status });
+    }
 
     // 1. Check if the funding record still exists in our DB
     const fundingRecord = await prisma.manuallyFunding.findFirst({

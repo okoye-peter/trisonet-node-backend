@@ -19,3 +19,38 @@ export const hasPaidPatronActivation = async (userId: bigint | number, minAmount
     });
     return !!paid;
 };
+
+export interface GroupPatronStatus {
+    /** in an organization that isn't an individual one (PHP-created organizations have a NULL type, so NULL counts as a group) */
+    isGroupPatron: boolean;
+    isOrganizationLeader: boolean;
+    /** the organization has a successful credit covering its plan's minimum (any successful credit when it has no plan) */
+    organizationFunded: boolean;
+}
+
+/**
+ * Group patrons never fund their own patronage wallet: the leader funds the organization balance and credits
+ * patronage wallets from it. So a group patron counts as activated once their organization is funded.
+ */
+export const getGroupPatronStatus = async (user: { id: bigint | number; patronGroupId?: bigint | number | null }): Promise<GroupPatronStatus> => {
+    const none = { isGroupPatron: false, isOrganizationLeader: false, organizationFunded: false };
+    if (!user.patronGroupId) return none;
+
+    const group = await prisma.patronGroup.findUnique({
+        where: { id: BigInt(user.patronGroupId) },
+        select: { id: true, type: true, userId: true, plan: { select: { minAmount: true } } },
+    });
+    if (!group || group.type === 'individual') return none;
+
+    const minAmount = Number((group as any).plan?.minAmount) || 0;
+    const funded = await prisma.patronGroupTransaction.findFirst({
+        where: { patronGroupId: group.id, type: 'credit', status: 'success', ...(minAmount > 0 ? { amount: { gte: minAmount } } : {}) },
+        select: { id: true },
+    });
+
+    return {
+        isGroupPatron: true,
+        isOrganizationLeader: String(group.userId) === String(user.id),
+        organizationFunded: !!funded,
+    };
+};

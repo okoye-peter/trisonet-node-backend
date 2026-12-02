@@ -13,7 +13,7 @@ import { bankAccountNameMatches } from "../utils/nameMatcher";
 import { addSmsJob, addOtpEmailJob } from '../queue';
 import StateMigrationService from '../services/state_migration.service';
 import { PatronAdminLinkService } from '../services/patron_admin_link.service';
-import { hasPaidPatronActivation } from '../services/patron_activation';
+import { hasPaidPatronActivation, getGroupPatronStatus, type GroupPatronStatus } from '../services/patron_activation';
 
 export const getUserReferrals = asyncHandler(async (req: any, res: Response, next: NextFunction) => {
     const { page, limit, search } = req.query;
@@ -62,6 +62,7 @@ export const getAuthUser = asyncHandler(async (req: any, res: Response, next: Ne
     // Compute patron-specific fields
     let patronActivated = false;
     let patronPlan = null;
+    let groupStatus: GroupPatronStatus = { isGroupPatron: false, isOrganizationLeader: false, organizationFunded: false };
 
     if (Number(user.role) === ROLES.PATRON) {
         const plan = user.patronPlanId
@@ -74,7 +75,10 @@ export const getAuthUser = asyncHandler(async (req: any, res: Response, next: Ne
                 : null;
 
         patronPlan = plan;
+        groupStatus = await getGroupPatronStatus(user);
         patronActivated = (await hasPaidPatronActivation(user.id, plan?.minAmount)) ||
+            // Group patrons are activated by their organization being funded, not by a payment of their own.
+            groupStatus.organizationFunded ||
             // The admin member account never pays a patron plan; it works through its patron links.
             (await PatronAdminLinkService.isAdminMember(user.id));
     }
@@ -95,7 +99,7 @@ export const getAuthUser = asyncHandler(async (req: any, res: Response, next: Ne
         && !user.blockedAt;
 
     sendSuccess(res, 200, 'User fetched successfully', {
-        user: { ...user, wallets, patronPlan, patronActivated, isPendingLevel2Migration, canAccessAuction, state }
+        user: { ...user, wallets, patronPlan, patronActivated, isGroupPatron: groupStatus.isGroupPatron, isOrganizationLeader: groupStatus.isOrganizationLeader, isPendingLevel2Migration, canAccessAuction, state }
     });
 });
 
