@@ -35,8 +35,15 @@ export const getDashboard = asyncHandler(async (req: Request, res: Response, nex
 
     let isFunded = false;
     let minRequirement = 0;
+    // The organization's first credit and how much of it has been credited out: the admin may only use
+    // (half of) first-funding money, so the leader sees how much of it is still to be shared out.
+    let firstFunding: { amount: number; distributed: number } | null = null;
 
     if (user.patronGroupId) {
+        const shares = await PatronAdminLinkService.organizationFirstFundingShares([BigInt(user.patronGroupId)]);
+        const g = shares.byGroup.get(String(user.patronGroupId));
+        firstFunding = g ? { amount: g.firstFunding, distributed: g.distributed } : null;
+
         patronGroup = await prisma.patronGroup.findUnique({
             where: { id: user.patronGroupId },
             include: {
@@ -165,7 +172,8 @@ export const getDashboard = asyncHandler(async (req: Request, res: Response, nex
             planName: (patronGroup as any).plan?.name || 'Organization',
             balance,
             isFunded,
-            minRequirement
+            minRequirement,
+            firstFunding,
         } : null,
         members,
         coPatrons,
@@ -1310,7 +1318,8 @@ export const getAdminMemberInfo = asyncHandler(async (req: Request, res: Respons
         PatronAdminLinkService.patronageBalance(payerId),
         PatronAdminLinkService.activationFee(),
     ]);
-    const round = payerId ? await PatronAdminLinkService.roundState(link, payerId, balance, fee) : null;
+    // Shown to the patron so they can see exactly what the admin may use: half of their first funding only.
+    const access = payerId ? await PatronAdminLinkService.adminAccess(payerId, balance, fee) : null;
 
     return sendSuccess(res, 200, 'Admin member info retrieved successfully', {
         isAdminMember: false,
@@ -1318,9 +1327,13 @@ export const getAdminMemberInfo = asyncHandler(async (req: Request, res: Respons
             name: 'Trisonet (admin)',
             patronageBalance: balance,
             activationFee: fee,
-            availableSlots: round?.adminSlots ?? 0,
-            membersRemaining: round?.membersRemaining ?? 0,
-            roundStatus: round?.status ?? 'needs_funding',
+            availableSlots: access?.adminSlots ?? 0,
+            firstFunding: access?.firstFunding ?? 0,
+            firstFundingSlots: access?.firstFundingSlots ?? 0,
+            adminQuota: access?.adminQuota ?? 0,
+            adminUsed: access?.adminUsed ?? 0,
+            registrations: access?.registrations ?? 0,
+            status: access?.status ?? 'not_funded',
         },
     });
 });

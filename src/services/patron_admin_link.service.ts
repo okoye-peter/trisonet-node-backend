@@ -5,7 +5,6 @@ import { getSetting } from "./setting.service.js";
 import { AccountActivationService } from "./account_activation.service.js";
 import { CommissionLogService } from "./commission_log.service.js";
 import { AppError } from "../utils/AppError.js";
-import { toPhpWallClock } from "../utils/phpClock.js";
 
 /**
  * Admin acts as a member patron under every top-level patron, from one account.
@@ -72,26 +71,57 @@ function newCode(): string {
 
 export const ADMIN_LINK_LIMIT_REACHED_ERROR = 'This registration link has reached its limit for now, please try again later';
 
-type RoundFields = { roundSlots: number | null; roundAdminQuota: number; roundAdminUsed: number; roundBaseCount: number };
-
-export interface RoundState {
-    /** registrations the admin can still make through the link right now */
-    adminSlots: number;
-    /** registrations the patron's own members still need to make before the link reopens */
-    membersRemaining: number;
-    status: 'open' | 'waiting_for_members' | 'needs_funding';
-    walletSlots: number;
-    roundSlots: number | null;
-    adminQuota: number;
-    adminUsed: number;
+/** Signup error for an admin link the admin can't use right now. */
+function accessError(access: { status: string }): string {
+    switch (access.status) {
+        case 'first_funding_used':
+        case 'quota_used':
+        case 'not_funded':
+            return 'This registration link is no longer available, please contact support';
+        default:
+            return ADMIN_LINK_LIMIT_REACHED_ERROR;
+    }
 }
 
-function describeRound(round: RoundFields, charged: number) {
-    if (round.roundSlots === null) return { adminLeft: 0, membersLeft: 0 };
-    const adminLeft = Math.max(0, round.roundAdminQuota - round.roundAdminUsed);
-    const membersUsed = Math.max(0, charged - round.roundBaseCount - round.roundAdminUsed);
-    const membersLeft = Math.max(0, (round.roundSlots - round.roundAdminQuota) - membersUsed);
-    return { adminLeft, membersLeft };
+/**
+ * What the admin may do with one patron's link. The admin only ever draws on the patron's FIRST funding:
+ *  - individual patron: their first confirmed activation payment (principal, charges excluded);
+ *  - organization leader / sub-patron: their share of the organization's first credit, i.e. the first-funding
+ *    money the leader has credited to their patronage wallet (oldest money is shared out first).
+ * The admin may use half of the registrations that money pays for. Every registration charged to the wallet
+ * (admin's or the patron's own) uses it up; once it's used up the admin's access ends for good, even if the
+ * admin hadn't used its half. Later fundings are never available to the admin.
+ */
+export interface AdminAccess {
+    /** first funding available to this patron's wallet, in naira (grows while the leader shares out the organization's first credit) */
+    firstFunding: number;
+    /** registrations the first funding pays for */
+    firstFundingSlots: number;
+    /** half of firstFundingSlots, rounded down */
+    adminQuota: number;
+    /** admin-link registrations charged to this patron so far */
+    adminUsed: number;
+    /** all registrations charged to this patron's wallet so far (admin's and the patron's own) */
+    registrations: number;
+    /** registrations the admin can make right now */
+    adminSlots: number;
+    walletSlots: number;
+    status: 'open' | 'not_funded' | 'quota_used' | 'first_funding_used' | 'needs_funding';
+}
+
+function computeAccess(firstFunding: number, fee: number, registrations: number, adminUsed: number, balance: number): AdminAccess {
+    const firstFundingSlots = fee > 0 ? Math.max(0, Math.floor(firstFunding / fee)) : 0;
+    const adminQuota = Math.floor(firstFundingSlots / 2);
+    const walletSlots = fee > 0 ? Math.max(0, Math.floor(balance / fee)) : 0;
+    const base = { firstFunding, firstFundingSlots, adminQuota, adminUsed, registrations, walletSlots };
+
+    if (firstFundingSlots === 0) return { ...base, adminSlots: 0, status: 'not_funded' };
+    if (registrations >= firstFundingSlots) return { ...base, adminSlots: 0, status: 'first_funding_used' };
+    if (adminUsed >= adminQuota) return { ...base, adminSlots: 0, status: 'quota_used' };
+    if (walletSlots < 1) return { ...base, adminSlots: 0, status: 'needs_funding' };
+
+    const adminSlots = Math.min(adminQuota - adminUsed, firstFundingSlots - registrations, walletSlots);
+    return { ...base, adminSlots, status: 'open' };
 }
 
 export class PatronAdminLinkService {
@@ -161,60 +191,111 @@ export class PatronAdminLinkService {
     }
 
     /**
-     * The admin may only use half of a patron's slots per round.
-     *
-     * A round starts with the slots the patronage balance funds (needs at least 2). The admin gets
-     * floor(slots / 2); the rest belong to the patron's own registrations. Once the admin has used
-     * its half, the link stays locked until the patron's registrations use theirs (or the wallet
-     * runs dry), then a new round starts on whatever the balance funds at that point.
-     *
-     * May start/clear a round on the link, so pass the transaction when the result decides whether
-     * a signup goes through. Mirrors PatronAdminLinkService::roundState() in PHP.
+     * Each paying patron's first funding (see AdminAccess), keyed by patron id string.
+     * Mirrors PatronAdminLinkService::firstFundings() in PHP.
      */
-    static async roundState(
-        link: RoundFields & { id: bigint },
-        patronId: bigint,
-        balance: number,
-        fee: number,
-        opts: { charged?: number; client?: Client } = {},
-    ): Promise<RoundState> {
-        const client = opts.client ?? prisma;
-        const walletSlots = this.availableSlots(balance, fee);
-        const charged = opts.charged ?? await this.chargedCount(patronId, client);
+    static async firstFundings(patronIds: bigint[], client: Client = prisma): Promise<Map<string, number>> {
+        const ids = [...new Set(patronIds.map(String))].map(BigInt);
+        const result = new Map(ids.map(id => [id.toString(), 0]));
+        if (ids.length === 0) return result;
 
-        let round: RoundFields = {
-            roundSlots: link.roundSlots,
-            roundAdminQuota: link.roundAdminQuota,
-            roundAdminUsed: link.roundAdminUsed,
-            roundBaseCount: link.roundBaseCount,
-        };
-        let current = describeRound(round, charged);
-        const roundOver = round.roundSlots === null
-            || (current.adminLeft === 0 && (current.membersLeft === 0 || walletSlots === 0));
+        const patrons = await client.user.findMany({
+            where: { id: { in: ids } },
+            select: { id: true, patronGroupId: true, patronGroup: { select: { type: true } } },
+        });
+        const inGroup = patrons.filter(p => p.patronGroupId && p.patronGroup?.type !== 'individual');
+        const individuals = patrons.filter(p => !inGroup.includes(p)).map(p => p.id);
 
-        if (roundOver) {
-            if (walletSlots >= 2) {
-                round = { roundSlots: walletSlots, roundAdminQuota: Math.floor(walletSlots / 2), roundAdminUsed: 0, roundBaseCount: charged };
-                await client.patronAdminLink.update({ where: { id: link.id }, data: { ...round, roundStartedAt: toPhpWallClock() } });
-            } else if (round.roundSlots !== null) {
-                round = { roundSlots: null, roundAdminQuota: 0, roundAdminUsed: 0, roundBaseCount: 0 };
-                await client.patronAdminLink.update({ where: { id: link.id }, data: { ...round, roundStartedAt: null } });
+        // Individuals: first confirmed activation payment, minus its service charge
+        if (individuals.length > 0) {
+            const payments = await client.$queryRaw<{ userId: bigint; amount: unknown; charges: unknown }[]>`
+                SELECT pv.user_id AS userId, pap.amount, pap.charges
+                FROM user_patron_activation_pivot_table pv
+                JOIN patron_activation_payments pap ON pap.id = pv.patron_activation_payment_id
+                WHERE pap.status = 1 AND pv.user_id IN (${Prisma.join(individuals)})
+                ORDER BY pap.created_at ASC, pap.id ASC`;
+            const seen = new Set<string>();
+            for (const p of payments) {
+                const key = String(p.userId);
+                if (seen.has(key)) continue;
+                seen.add(key);
+                result.set(key, Math.max(0, Number(p.amount ?? 0) - Number(p.charges ?? 0)));
             }
-            current = describeRound(round, charged);
         }
 
-        const adminSlots = Math.min(current.adminLeft, walletSlots);
-        const membersRemaining = current.adminLeft > 0 ? 0 : current.membersLeft;
+        // Organization patrons: the organization's first credit, shared out oldest-first by the leader's credits
+        const groupIds = [...new Set(inGroup.map(p => p.patronGroupId!.toString()))].map(BigInt);
+        if (groupIds.length > 0) {
+            const shares = await this.organizationFirstFundingShares(groupIds, client);
+            for (const p of inGroup) {
+                result.set(p.id.toString(), shares.byPatron.get(p.id.toString()) ?? 0);
+            }
+        }
+        return result;
+    }
 
-        return {
-            adminSlots,
-            membersRemaining,
-            status: adminSlots > 0 ? 'open' : (membersRemaining > 0 && walletSlots > 0 ? 'waiting_for_members' : 'needs_funding'),
-            walletSlots,
-            roundSlots: round.roundSlots,
-            adminQuota: round.roundAdminQuota,
-            adminUsed: round.roundAdminUsed,
-        };
+    /**
+     * For each organization: its first credit, how much of it the leader has credited out so far, and each
+     * patron's share. Credits out (Credit Sub-Patron) use the oldest money first, so the first credits out,
+     * up to the first credit's amount, are first-funding money.
+     */
+    static async organizationFirstFundingShares(groupIds: bigint[], client: Client = prisma) {
+        const firsts = await client.$queryRaw<{ groupId: bigint; amount: unknown }[]>`
+            SELECT t.patron_group_id AS groupId, t.amount
+            FROM patron_group_transactions t
+            WHERE t.type = 'credit' AND t.status = 'success' AND t.patron_group_id IN (${Prisma.join(groupIds)})
+              AND t.id = (SELECT MIN(t2.id) FROM patron_group_transactions t2
+                          WHERE t2.patron_group_id = t.patron_group_id AND t2.type = 'credit' AND t2.status = 'success')`;
+        const debits = await client.$queryRaw<{ groupId: bigint; amount: unknown; userId: bigint }[]>`
+            SELECT t.patron_group_id AS groupId, t.amount, w.user_id AS userId
+            FROM patron_group_transactions t JOIN wallets w ON w.id = t.wallet_id
+            WHERE t.type = 'debit' AND t.status = 'success' AND t.patron_group_id IN (${Prisma.join(groupIds)})
+            ORDER BY t.id ASC`;
+
+        const byGroup = new Map<string, { firstFunding: number; distributed: number }>();
+        for (const f of firsts) byGroup.set(String(f.groupId), { firstFunding: Number(f.amount ?? 0), distributed: 0 });
+
+        const byPatron = new Map<string, number>();
+        for (const d of debits) {
+            const g = byGroup.get(String(d.groupId));
+            if (!g) continue;
+            const portion = Math.min(Number(d.amount ?? 0), Math.max(0, g.firstFunding - g.distributed));
+            if (portion <= 0) continue;
+            g.distributed += portion;
+            const key = String(d.userId);
+            byPatron.set(key, (byPatron.get(key) ?? 0) + portion);
+        }
+        return { byGroup, byPatron };
+    }
+
+    /** Admin-link registrations charged to each paying patron, keyed by patron id string. */
+    static async adminUsedCounts(patronIds: bigint[], client: Client = prisma): Promise<Map<string, number>> {
+        const ids = [...new Set(patronIds.map(String))];
+        const result = new Map(ids.map(id => [id, 0]));
+        if (ids.length === 0) return result;
+        // PHP writes paying_patron_id as a number, Node as a string: compare the unquoted value
+        const rows = await client.$queryRaw<{ payer: string; n: bigint }[]>`
+            SELECT JSON_UNQUOTE(JSON_EXTRACT(metadata, '$.paying_patron_id')) AS payer, COUNT(DISTINCT source_user_id) AS n
+            FROM commission_logs
+            WHERE processed_via = ${ADMIN_LINK_PROCESSED_VIA} AND type = 'patron'
+              AND JSON_UNQUOTE(JSON_EXTRACT(metadata, '$.paying_patron_id')) IN (${Prisma.join(ids)})
+            GROUP BY payer`;
+        for (const r of rows) result.set(String(r.payer), Number(r.n));
+        return result;
+    }
+
+    /**
+     * The admin's access to one patron's link (see AdminAccess). Pass the transaction when the result decides
+     * whether a signup goes through. Mirrors PatronAdminLinkService::adminAccess() in PHP.
+     */
+    static async adminAccess(patronId: bigint, balance: number, fee: number, client: Client = prisma): Promise<AdminAccess> {
+        const [firsts, charged, used] = await Promise.all([
+            this.firstFundings([patronId], client),
+            this.chargedCounts([patronId], client),
+            this.adminUsedCounts([patronId], client),
+        ]);
+        const key = patronId.toString();
+        return computeAccess(firsts.get(key) ?? 0, fee, charged.get(key) ?? 0, used.get(key) ?? 0, balance);
     }
 
     /**
@@ -243,7 +324,7 @@ export class PatronAdminLinkService {
 
     /**
      * Links used to be one per organization, paid by its leader. Each becomes the leader's own link,
-     * keeping its code (links already shared keep working) and its round, since the payer is the same.
+     * keeping its code (links already shared keep working); the payer is the same.
      *
      * If the leader already has a link of their own, two links on one wallet would give the admin two
      * halves, so only one survives: the leader's link is dropped when it was never used, otherwise
@@ -320,8 +401,9 @@ export class PatronAdminLinkService {
             throw new AppError('The selected patron has insufficient funds, please contact them to fund their patronage wallet to proceed with registration', 400);
         }
 
-        if ((await this.roundState(link, patron.id, balance, fee)).adminSlots < 1) {
-            throw new AppError(ADMIN_LINK_LIMIT_REACHED_ERROR, 400);
+        const access = await this.adminAccess(patron.id, balance, fee);
+        if (access.adminSlots < 1) {
+            throw new AppError(accessError(access), 400);
         }
 
         return { linkId: link.id, patronLeaderId: link.patronLeaderId, patronGroupId: link.patronGroupId, payingPatronId: patron.id };
@@ -338,13 +420,13 @@ export class PatronAdminLinkService {
             this.adminMemberId(),
         ]);
 
-        // Lock the link so two concurrent signups can't both take the admin's last slot of the round.
-        // Runs before this user gets patronId, so it isn't counted as one of the patron's own.
+        // Lock the link so two concurrent signups can't both take the admin's last first-funding slot.
+        // Runs before this user gets patronId, so it isn't counted yet.
         await tx.$queryRaw`SELECT id FROM patron_admin_links WHERE id = ${resolved.linkId} FOR UPDATE`;
-        const link = await tx.patronAdminLink.findUniqueOrThrow({ where: { id: resolved.linkId } });
         const balance = await this.patronageBalance(resolved.payingPatronId, tx);
-        if ((await this.roundState(link, resolved.payingPatronId, balance, fee, { client: tx })).adminSlots < 1) {
-            throw new AppError(ADMIN_LINK_LIMIT_REACHED_ERROR, 400);
+        const access = await this.adminAccess(resolved.payingPatronId, balance, fee, tx);
+        if (access.adminSlots < 1) {
+            throw new AppError(accessError(access), 400);
         }
 
         // Conditional decrement so two concurrent signups can't overdraw the wallet.
@@ -359,7 +441,7 @@ export class PatronAdminLinkService {
         // Recorded under the top-level patron, who has no upline, so the activation-time
         // patron block logs "skipped" and the commission below is the only one paid.
         await tx.user.update({ where: { id: userId }, data: { patronId: resolved.payingPatronId } });
-        await tx.patronAdminLink.update({ where: { id: resolved.linkId }, data: { roundAdminUsed: { increment: 1 } } });
+        // (the admin's usage is counted from the commission log below, which carries paying_patron_id)
 
         await AccountActivationService.activateUserAccountOptimized(userId, { tx, source: ADMIN_LINK_PROCESSED_VIA });
 
@@ -409,9 +491,11 @@ export class PatronAdminLinkService {
 
         const payerIds = [...new Set(links.map(l => payingPatron(l)?.id).filter((id): id is bigint => !!id))];
 
-        const [wallets, charged, logs] = await Promise.all([
+        const [wallets, charged, firsts, used, logs] = await Promise.all([
             prisma.wallet.findMany({ where: { userId: { in: payerIds }, type: WalletType.patronage }, select: { userId: true, amount: true } }),
             this.chargedCounts(payerIds),
+            this.firstFundings(payerIds),
+            this.adminUsedCounts(payerIds),
             adminId
                 ? prisma.commissionLog.findMany({
                     where: { recipientId: adminId, processedVia: ADMIN_LINK_PROCESSED_VIA, status: 'success' },
@@ -430,15 +514,14 @@ export class PatronAdminLinkService {
             stats.set(linkId, entry);
         }
 
-        const noRound: RoundState = { adminSlots: 0, membersRemaining: 0, status: 'needs_funding', walletSlots: 0, roundSlots: null, adminQuota: 0, adminUsed: 0 };
-
-        const rows = await Promise.all(links.map(async link => {
+        const rows = links.map(link => {
             const patron = payingPatron(link);
-            const balance = patron ? balances.get(patron.id.toString()) ?? 0 : 0;
+            const key = patron?.id.toString() ?? '';
+            const balance = patron ? balances.get(key) ?? 0 : 0;
             const stat = stats.get(link.id.toString()) ?? { registered: 0, earned: 0 };
-            const round = patron
-                ? await this.roundState(link, patron.id, balance, fee, { charged: charged.get(patron.id.toString()) ?? 0 })
-                : noRound;
+            const access = computeAccess(
+                patron ? firsts.get(key) ?? 0 : 0, fee, charged.get(key) ?? 0, used.get(key) ?? 0, balance,
+            );
             const { type, name, organization } = describeLink(link);
             return {
                 id: link.id.toString(),
@@ -449,13 +532,13 @@ export class PatronAdminLinkService {
                 organization,
                 patron: patron ? { id: patron.id.toString(), name: patron.name, email: patron.email } : null,
                 patronageBalance: balance,
-                // the admin's remaining share this round, not the whole wallet
-                availableSlots: round.adminSlots,
-                round,
+                // what the admin can still register from this patron's first funding, not the whole wallet
+                availableSlots: access.adminSlots,
+                access,
                 registered: stat.registered,
                 earned: stat.earned,
             };
-        }));
+        });
 
         return {
             activationFee: fee,
