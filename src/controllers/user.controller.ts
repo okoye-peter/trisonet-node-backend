@@ -344,10 +344,11 @@ export const updatePassword = asyncHandler(async (req: Request, res: Response, n
     const user = req.user;
     const { currentPassword, password } = req.body;
     const isPasswordValid = await bcrypt.compare(currentPassword, user.password);
+    // Stop here: before this returned, a wrong current password still went on to change the password.
     if (!isPasswordValid) {
-        sendSuccess(res, 400, 'Invalid current password');
+        return next(new AppError('Invalid current password', 400));
     }
-    const updatedUser = await prisma.user.update({
+    await prisma.user.update({
         where: {
             id: user.id
         },
