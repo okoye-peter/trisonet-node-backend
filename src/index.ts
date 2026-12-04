@@ -40,6 +40,7 @@ import categoryRouter from './routes/category.route';
 import shopOrderRouter from './routes/order.route';
 import reviewRouter from './routes/review.route';
 import linkedAccountRouter from './routes/linked_account.route';
+import coopRouter from './routes/coop.route';
 import storeGuestRouter from './routes/store_guest.route';
 import sellerRouter from './routes/seller.route';
 import { Server as SocketIOServer } from 'socket.io';
@@ -50,6 +51,8 @@ import './queue';
 
 // Initialize auction expiry sweep (isolated from the pre-existing, currently-unimported ./cron)
 import './cron/auction.cron';
+// Cooperative: payment reconciliation and lock maturity
+import './cron/coop.cron';
 
 const app = express();
 const PORT = process.env.PORT || 3000;
@@ -137,6 +140,7 @@ app.use('/api/reviews', reviewRouter);
 app.use('/api/store-guest', storeGuestRouter);
 app.use('/api/seller', sellerRouter);
 app.use('/api/linked-accounts', linkedAccountRouter);
+app.use('/api/coop', coopRouter);
 app.get('/api/test', (req: Request, res: Response) => {
     const encryptedText = encryptText('Hello World');
     const decryptedText = decryptEncryptedText(encryptedText);

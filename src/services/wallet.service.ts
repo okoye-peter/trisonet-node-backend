@@ -3,6 +3,7 @@ import { ROLES } from "../config/constants.js";
 import NotificationService from "./notification.service";
 import bcrypt from "bcryptjs";
 import { AppError } from "../utils/AppError.js";
+import { coopWalletBlock } from "./coop_loan_guard.js";
 
 class WalletService {
     static async createWallets(userId: bigint, role: number, tx?: Prisma.TransactionClient, walletTypes?: WalletType[]) {
@@ -113,6 +114,11 @@ class WalletService {
 
             if (!senderWallet || senderWallet.userId !== sender.id) {
                 throw new Error('Invalid wallet ID');
+            }
+
+            const coopBlock = await coopWalletBlock(senderWallet, tx);
+            if (coopBlock) {
+                throw new Error(coopBlock.message);
             }
 
             if (senderWallet.amount < amount) {

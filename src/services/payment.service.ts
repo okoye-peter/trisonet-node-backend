@@ -10,6 +10,7 @@ import { renderOrderItemsHtml } from './email.service.js';
 import { TermiiService } from './termii.service.js';
 import { computeSellerPayout, getSellerCommissionRate, notifySellersOfNewOrders } from './seller_order.service.js';
 import AuctionService from './auction.service.js';
+import { CoopService, COOP_REF_PREFIX } from './coop.service.js';
 
 
 export class PaymentService {
@@ -22,6 +23,11 @@ export class PaymentService {
         if (!['PAYMENT_COMPLETE', 'PARTIAL_PAYMENT'].includes(event)) {
             pagaLogger.error(`Paga webhook received for ref: ${externalReferenceNumber} with event: ${event} and status: ${status}. data: ${JSON.stringify(payload)}`);
             return { status: 'skipped' };
+        }
+
+        // Cooperative payments are confirmed with Paga's status API before anything is credited.
+        if (externalReferenceNumber.startsWith(COOP_REF_PREFIX)) {
+            return await CoopService.handleTransferWebhook(payload);
         }
 
         if (externalReferenceNumber.startsWith('PG_FUND')) {
@@ -371,7 +377,7 @@ export class PaymentService {
         });
 
         if (!wallet) {
-            throw new AppError('Patronage wallet not found', 400);
+            throw new AppError('Patron wallet not found', 400);
         }
 
         const pagaService = new PagaService();
@@ -432,7 +438,7 @@ export class PaymentService {
 
         // Restriction: Patrons cannot fund their direct wallet
         if (user.role === ROLES.PATRON) {
-            throw new AppError('Patrons are restricted from manually funding their direct wallet. Please fund your patronage wallet or organization balance instead.', 400);
+            throw new AppError('Patrons are restricted from manually funding their direct wallet. Please fund your patron wallet or organization balance instead.', 400);
         }
 
         const pagaService = new PagaService();
@@ -1354,6 +1360,10 @@ export class PaymentService {
         pagaLogger.info(`Paga card webhook received: reference=${reference}, amount=${amountPaid}`);
 
         // Route based on reference prefix
+        if (reference.startsWith(COOP_REF_PREFIX)) {
+            return await CoopService.handleCardWebhook(reference, amountPaid, payload);
+        }
+
         if (reference.startsWith('ACTIVATION') && !reference.startsWith('ACTIVATIONCARD')) {
             return await AccountActivationService.processActivationPayment(reference, amountPaid, 'paga_card_webhook');
         }

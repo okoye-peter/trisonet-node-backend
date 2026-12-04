@@ -265,7 +265,7 @@ export const handleAdultSponsorship = async (userId: bigint, username: string | 
         data: { amount: { decrement: activationFee } },
     });
     if (charged.count === 0) {
-        throw new Error('The selected patron has insufficient funds, please contact them to fund their patronage wallet to proceed with registration');
+        throw new Error('The selected patron has insufficient funds, please contact them to fund their patron wallet to proceed with registration');
     }
 
     // Recorded under the top-level patron (no upline), so the activation-time patron block logs "skipped"
@@ -329,7 +329,7 @@ export const handlePatron = async (patronId: string | null | undefined, user: Pi
     const patronageWallet = patron.wallets.find((w: any) => w.type === WalletType.patronage);
 
     if (!patronageWallet || Number(patronageWallet.amount) < amount) {
-        throw new Error('The selected patron has insufficient funds, please contact them to fund their patronage wallet to proceed with registration');
+        throw new Error('The selected patron has insufficient funds, please contact them to fund their patron wallet to proceed with registration');
     }
 
     await tx.wallet.update({

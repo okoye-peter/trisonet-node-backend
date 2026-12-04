@@ -942,7 +942,7 @@ export const initiateFunding = asyncHandler(async (req: Request, res: Response, 
     // credits patronage wallets from it, so organization members keep contributing through the organization.
     if (user.isGroupPatron) {
         if (!user.isOrganizationLeader) {
-            return next(new AppError("As a sub-patron in an organization you can't fund your patronage wallet yourself. Your organization leader credits it from the organization balance.", 403));
+            return next(new AppError("As a sub-patron in an organization you can't fund your patron wallet yourself. Your organization leader credits it from the organization balance.", 403));
         }
 
         const group = await prisma.patronGroup.findUnique({ where: { id: user.patronGroupId }, select: { id: true, name: true } });

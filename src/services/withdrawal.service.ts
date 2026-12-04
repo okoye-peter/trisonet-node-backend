@@ -7,6 +7,7 @@ import bcrypt from "bcryptjs";
 import { InitiateTransferInput } from "../validations/withdrawal.validation";
 import { PagaService } from "./paga.service";
 import { PatronAdminLinkService } from "./patron_admin_link.service.js";
+import { coopWalletBlock } from "./coop_loan_guard.js";
 
 export class WithdrawalService {
     /**
@@ -168,6 +169,11 @@ export class WithdrawalService {
             throw new AppError('Invalid wallet selected', 400);
         }
 
+        const coopBlock = await coopWalletBlock(wallet);
+        if (coopBlock) {
+            throw new AppError(coopBlock.message, 400);
+        }
+
         // Rule for Patrons: with patronId -> direct, without patronId -> indirect.
         // The admin member account has no patronId but earns member commission into direct.
         const isAdminMember = user.role === ROLES.PATRON && await PatronAdminLinkService.isAdminMember(user.id);
@@ -185,7 +191,7 @@ export class WithdrawalService {
 
         // Restriction: Patronage wallet is not withdrawable
         if (wallet.type === 'patronage') {
-            throw new AppError('The patronage wallet is restricted to sponsorship and member activations and cannot be withdrawn directly.', 400);
+            throw new AppError('The patron wallet is restricted to sponsorship and member activations and cannot be withdrawn directly.', 400);
         }
 
         // Restriction: shopping wallet is store credit only (from approved order
@@ -516,6 +522,14 @@ export class WithdrawalService {
 
         if (request.status !== 'pending') {
             throw new AppError(`Request already ${request.status}`, 400);
+        }
+
+        // A request made before the block started (own loan approved, or a guaranteed loan going overdue) must not be paid out.
+        const coopBlock = await coopWalletBlock(request.wallet);
+        if (coopBlock) {
+            throw new AppError(coopBlock.reason === 'own_loan'
+                ? 'This member owes a cooperative loan, so this withdrawal can\'t be paid until the loan is repaid. Deny it to return the money to their wallet.'
+                : 'Someone this member guarantees has an overdue cooperative loan, so this withdrawal can\'t be paid until it is repaid. Deny it to return the money to their wallet.', 400);
         }
 
         return this.executePayout(requestId, request.wallet);

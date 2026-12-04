@@ -1639,6 +1639,272 @@ model LinkedAccount {
   @@map("linked_accounts")
 }
 
+// ─── Cooperative savings-lock loan ────────────────────────────────────────────────────────────────
+// PHP owns the migration: 2026_11_25_100000_create_cooperative_loan_tables (read its header for the
+// whole flow). Not related to the GKWTH asset loan (Loan / `loans`). See services/coop.service.ts.
+// User relations are left out on purpose, so the User model doesn't grow six more back-relations;
+// the foreign keys still exist in the database.
+
+model CoopLoanPlan {
+  id                    BigInt            @id @default(autoincrement()) @db.UnsignedBigInt
+  name                  String            @db.VarChar(255)
+  description           String?           @db.Text
+  lockDurationDays      Int               @map("lock_duration_days") @db.UnsignedInt
+  /// loan = total savings x this; the member chooses the amount
+  loanMultiplier        Decimal           @default(1.00) @map("loan_multiplier") @db.Decimal(5, 2)
+  repaymentDurationDays Int               @map("repayment_duration_days") @db.UnsignedInt
+  lateFeePercent        Decimal           @default(0.00) @map("late_fee_percent") @db.Decimal(5, 2)
+  isActive              Boolean           @default(true) @map("is_active")
+  createdBy             BigInt?           @map("created_by") @db.UnsignedBigInt
+  updatedBy             BigInt?           @map("updated_by") @db.UnsignedBigInt
+  createdAt             DateTime?         @default(now()) @map("created_at") @db.Timestamp(0)
+  updatedAt             DateTime?         @updatedAt @map("updated_at") @db.Timestamp(0)
+  deletedAt             DateTime?         @map("deleted_at") @db.Timestamp(0)
+  locks                 CoopSavingsLock[]
+
+  @@map("coop_loan_plans")
+}
+
+model CoopMembership {
+  id                    BigInt               @id @default(autoincrement()) @db.UnsignedBigInt
+  userId                BigInt               @unique(map: "coop_memberships_user_id_unique") @map("user_id") @db.UnsignedBigInt
+  /// the active member who encouraged them to join; earns coop_referral_incentive_percent of the fee
+  referredBy            BigInt?              @map("referred_by") @db.UnsignedBigInt
+  occupation            String               @db.VarChar(255)
+  employerOrBusiness    String?              @map("employer_or_business") @db.VarChar(255)
+  monthlyIncome         Decimal?             @map("monthly_income") @db.Decimal(15, 2)
+  employmentStatus      String?              @map("employment_status") @db.VarChar(30)
+  residentialAddress    String               @map("residential_address") @db.Text
+  formData              Json?                @map("form_data")
+  status                CoopMembershipStatus @default(awaiting_payment)
+  rejectionReason       String?              @map("rejection_reason") @db.VarChar(255)
+  reviewedBy            BigInt?              @map("reviewed_by") @db.UnsignedBigInt
+  reviewedAt            DateTime?            @map("reviewed_at") @db.Timestamp(0)
+  feeAmount             Decimal?             @map("fee_amount") @db.Decimal(15, 2)
+  feePaidAt             DateTime?            @map("fee_paid_at") @db.Timestamp(0)
+  referralIncentiveAmount Decimal?           @map("referral_incentive_amount") @db.Decimal(15, 2)
+  referralIncentivePaidAt DateTime?          @map("referral_incentive_paid_at") @db.Timestamp(0)
+  createdAt             DateTime?            @default(now()) @map("created_at") @db.Timestamp(0)
+  updatedAt             DateTime?            @updatedAt @map("updated_at") @db.Timestamp(0)
+  locks                 CoopSavingsLock[]
+  payments              CoopPayment[]
+  guarantors            CoopMembershipGuarantor[]
+
+  @@index([status], map: "coop_memberships_status_index")
+  @@map("coop_memberships")
+}
+
+/// Owned by the PHP migration 2026_11_25_100000_create_cooperative_loan_tables.
+/// A cooperative member named as guarantor on a loan request. The loan goes to admin once 2 accept.
+model CoopLoanGuarantor {
+  id            BigInt              @id @default(autoincrement()) @db.UnsignedBigInt
+  loanId        BigInt              @map("loan_id") @db.UnsignedBigInt
+  borrowerId    BigInt              @map("borrower_id") @db.UnsignedBigInt
+  guarantorId   BigInt              @map("guarantor_id") @db.UnsignedBigInt
+  status        CoopGuarantorStatus @default(pending)
+  declineReason String?             @map("decline_reason") @db.VarChar(255)
+  respondedAt   DateTime?           @map("responded_at") @db.Timestamp(0)
+  createdAt     DateTime?           @default(now()) @map("created_at") @db.Timestamp(0)
+  updatedAt     DateTime?           @updatedAt @map("updated_at") @db.Timestamp(0)
+  loan          CoopLoan            @relation(fields: [loanId], references: [id], onDelete: Cascade, onUpdate: NoAction, map: "coop_loan_guarantors_loan_id_foreign")
+
+  @@index([guarantorId, status], map: "coop_loan_guarantors_guarantor_id_status_index")
+  @@index([loanId, status], map: "coop_loan_guarantors_loan_id_status_index")
+  @@index([borrowerId], map: "coop_loan_guarantors_borrower_id_foreign")
+  @@map("coop_loan_guarantors")
+}
+
+/// Guarantors on older membership applications (history only; guarantors are now asked per loan).
+model CoopMembershipGuarantor {
+  id            BigInt              @id @default(autoincrement()) @db.UnsignedBigInt
+  membershipId  BigInt              @map("membership_id") @db.UnsignedBigInt
+  applicantId   BigInt              @map("applicant_id") @db.UnsignedBigInt
+  guarantorId   BigInt              @map("guarantor_id") @db.UnsignedBigInt
+  status        CoopGuarantorStatus @default(pending)
+  declineReason String?             @map("decline_reason") @db.VarChar(255)
+  respondedAt   DateTime?           @map("responded_at") @db.Timestamp(0)
+  createdAt     DateTime?           @default(now()) @map("created_at") @db.Timestamp(0)
+  updatedAt     DateTime?           @updatedAt @map("updated_at") @db.Timestamp(0)
+  membership    CoopMembership      @relation(fields: [membershipId], references: [id], onDelete: Cascade, onUpdate: NoAction, map: "coop_membership_guarantors_membership_id_foreign")
+
+  @@index([guarantorId, status], map: "coop_membership_guarantors_guarantor_id_status_index")
+  @@index([membershipId, status], map: "coop_membership_guarantors_membership_id_status_index")
+  @@index([applicantId], map: "coop_membership_guarantors_applicant_id_foreign")
+  @@map("coop_membership_guarantors")
+}
+
+model CoopSavingsLock {
+  id                    BigInt         @id @default(autoincrement()) @db.UnsignedBigInt
+  userId                BigInt         @map("user_id") @db.UnsignedBigInt
+  membershipId          BigInt         @map("membership_id") @db.UnsignedBigInt
+  planId                BigInt         @map("plan_id") @db.UnsignedBigInt
+  /// user_id while the lock is open, NULL once closed: one open lock per user, enforced by the DB
+  openUserId            BigInt?        @unique(map: "coop_savings_locks_open_user_id_unique") @map("open_user_id") @db.UnsignedBigInt
+  planName              String         @map("plan_name") @db.VarChar(255)
+  /// total saved so far (deposit + top-ups); loanAmount is always this x loanMultiplier
+  lockAmount            Decimal        @map("lock_amount") @db.Decimal(15, 2)
+  lockDurationDays      Int            @map("lock_duration_days") @db.UnsignedInt
+  loanMultiplier        Decimal        @default(1.00) @map("loan_multiplier") @db.Decimal(5, 2)
+  loanAmount            Decimal        @map("loan_amount") @db.Decimal(15, 2)
+  repaymentDurationDays Int            @map("repayment_duration_days") @db.UnsignedInt
+  lateFeePercent        Decimal        @default(0.00) @map("late_fee_percent") @db.Decimal(5, 2)
+  status                CoopLockStatus @default(pending_deposit)
+  lockedAt              DateTime?      @map("locked_at") @db.Timestamp(0)
+  maturesAt             DateTime?      @map("matures_at") @db.Timestamp(0)
+  withdrawnAt           DateTime?      @map("withdrawn_at") @db.Timestamp(0)
+  closedAt              DateTime?      @map("closed_at") @db.Timestamp(0)
+  createdAt             DateTime?      @default(now()) @map("created_at") @db.Timestamp(0)
+  updatedAt             DateTime?      @updatedAt @map("updated_at") @db.Timestamp(0)
+  membership            CoopMembership @relation(fields: [membershipId], references: [id], onDelete: Restrict, onUpdate: NoAction, map: "coop_savings_locks_membership_id_foreign")
+  plan                  CoopLoanPlan   @relation(fields: [planId], references: [id], onDelete: Restrict, onUpdate: NoAction, map: "coop_savings_locks_plan_id_foreign")
+  loans                 CoopLoan[]
+  payments              CoopPayment[]
+
+  @@index([userId, status], map: "coop_savings_locks_user_id_status_index")
+  @@index([status, maturesAt], map: "coop_savings_locks_status_matures_at_index")
+  @@index([membershipId], map: "coop_savings_locks_membership_id_foreign")
+  @@index([planId], map: "coop_savings_locks_plan_id_foreign")
+  @@map("coop_savings_locks")
+}
+
+model CoopLoan {
+  id                BigInt              @id @default(autoincrement()) @db.UnsignedBigInt
+  lockId            BigInt              @map("lock_id") @db.UnsignedBigInt
+  userId            BigInt              @map("user_id") @db.UnsignedBigInt
+  amount            Decimal             @db.Decimal(15, 2)
+  lateFeePercent    Decimal             @default(0.00) @map("late_fee_percent") @db.Decimal(5, 2)
+  lateFeeAmount     Decimal             @default(0.00) @map("late_fee_amount") @db.Decimal(15, 2)
+  amountRepaid      Decimal             @default(0.00) @map("amount_repaid") @db.Decimal(15, 2)
+  /// the cooperative balance: loan money paid out but not yet withdrawn to the bank
+  balance           Decimal             @default(0.00) @db.Decimal(15, 2)
+  status            CoopLoanStatus      @default(pending)
+  rejectionReason   String?             @map("rejection_reason") @db.VarChar(255)
+  reviewedBy        BigInt?             @map("reviewed_by") @db.UnsignedBigInt
+  reviewedAt        DateTime?           @map("reviewed_at") @db.Timestamp(0)
+  disbursedAt       DateTime?           @map("disbursed_at") @db.Timestamp(0)
+  dueAt             DateTime?           @map("due_at") @db.Timestamp(0)
+  lateFeeAppliedAt  DateTime?           @map("late_fee_applied_at") @db.Timestamp(0)
+  repaidAt          DateTime?           @map("repaid_at") @db.Timestamp(0)
+  createdAt         DateTime?           @default(now()) @map("created_at") @db.Timestamp(0)
+  updatedAt         DateTime?           @updatedAt @map("updated_at") @db.Timestamp(0)
+  lock              CoopSavingsLock     @relation(fields: [lockId], references: [id], onDelete: Restrict, onUpdate: NoAction, map: "coop_loans_lock_id_foreign")
+  repayments        CoopLoanRepayment[]
+  payments          CoopPayment[]
+  guarantors        CoopLoanGuarantor[]
+
+  @@index([lockId], map: "coop_loans_lock_id_foreign")
+  @@index([userId, status], map: "coop_loans_user_id_status_index")
+  @@index([status, dueAt], map: "coop_loans_status_due_at_index")
+  @@map("coop_loans")
+}
+
+model CoopPayment {
+  id             BigInt             @id @default(autoincrement()) @db.UnsignedBigInt
+  userId         BigInt             @map("user_id") @db.UnsignedBigInt
+  purpose        CoopPaymentPurpose
+  membershipId   BigInt?            @map("membership_id") @db.UnsignedBigInt
+  lockId         BigInt?            @map("lock_id") @db.UnsignedBigInt
+  loanId         BigInt?            @map("loan_id") @db.UnsignedBigInt
+  amount         Decimal            @db.Decimal(15, 2)
+  amountReceived Decimal?           @map("amount_received") @db.Decimal(15, 2)
+  reference      String             @unique(map: "coop_payments_reference_unique") @db.VarChar(255)
+  channel        CoopPaymentChannel
+  status         CoopPaymentStatus  @default(pending)
+  paidAt         DateTime?          @map("paid_at") @db.Timestamp(0)
+  payload        Json?
+  createdAt      DateTime?          @default(now()) @map("created_at") @db.Timestamp(0)
+  updatedAt      DateTime?          @updatedAt @map("updated_at") @db.Timestamp(0)
+  membership     CoopMembership?    @relation(fields: [membershipId], references: [id], onDelete: Restrict, onUpdate: NoAction, map: "coop_payments_membership_id_foreign")
+  lock           CoopSavingsLock?   @relation(fields: [lockId], references: [id], onDelete: Restrict, onUpdate: NoAction, map: "coop_payments_lock_id_foreign")
+  loan           CoopLoan?          @relation(fields: [loanId], references: [id], onDelete: Restrict, onUpdate: NoAction, map: "coop_payments_loan_id_foreign")
+  repayment      CoopLoanRepayment?
+
+  @@index([purpose, status], map: "coop_payments_purpose_status_index")
+  @@index([membershipId], map: "coop_payments_membership_id_foreign")
+  @@index([lockId], map: "coop_payments_lock_id_foreign")
+  @@index([loanId], map: "coop_payments_loan_id_foreign")
+  @@map("coop_payments")
+}
+
+model CoopLoanRepayment {
+  id        BigInt              @id @default(autoincrement()) @db.UnsignedBigInt
+  loanId    BigInt              @map("loan_id") @db.UnsignedBigInt
+  userId    BigInt              @map("user_id") @db.UnsignedBigInt
+  amount    Decimal             @db.Decimal(15, 2)
+  method    CoopRepaymentMethod
+  paymentId BigInt?             @unique(map: "coop_loan_repayments_payment_id_unique") @map("payment_id") @db.UnsignedBigInt
+  createdAt DateTime?           @default(now()) @map("created_at") @db.Timestamp(0)
+  updatedAt DateTime?           @updatedAt @map("updated_at") @db.Timestamp(0)
+  loan      CoopLoan            @relation(fields: [loanId], references: [id], onDelete: Restrict, onUpdate: NoAction, map: "coop_loan_repayments_loan_id_foreign")
+  payment   CoopPayment?        @relation(fields: [paymentId], references: [id], onDelete: Restrict, onUpdate: NoAction, map: "coop_loan_repayments_payment_id_foreign")
+
+  @@index([loanId], map: "coop_loan_repayments_loan_id_foreign")
+  @@map("coop_loan_repayments")
+}
+
+enum CoopMembershipStatus {
+  awaiting_payment
+  awaiting_guarantors
+  pending_review
+  rejected
+  active
+}
+
+enum CoopGuarantorStatus {
+  pending
+  accepted
+  declined
+  removed
+  released
+}
+
+enum CoopLockStatus {
+  pending_deposit
+  locked
+  matured
+  loan_requested
+  loan_active
+  completed
+  withdrawn
+  abandoned
+}
+
+enum CoopLoanStatus {
+  awaiting_guarantors
+  pending
+  active
+  overdue
+  repaid
+  rejected
+  cancelled
+}
+
+enum CoopPaymentPurpose {
+  membership_fee
+  lock_deposit
+  lock_topup
+  loan_repayment
+}
+
+enum CoopPaymentChannel {
+  bank_transfer
+  card
+}
+
+enum CoopPaymentStatus {
+  pending
+  paid
+  failed
+  mismatch
+}
+
+enum CoopRepaymentMethod {
+  wallet
+  coop_balance
+  bank_transfer
+  card
+}
+
 model PatronGroupTransaction {
   id            BigInt                       @id @default(autoincrement()) @db.UnsignedBigInt
   patronGroupId BigInt                       @map("patron_group_id") @db.UnsignedBigInt
@@ -2247,6 +2513,7 @@ enum CommissionLogType {
   seller_sale
   platform_commission
   state_leader
+  coop_referral
 }
 
 enum CommissionLogStatus {

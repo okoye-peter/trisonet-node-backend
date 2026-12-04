@@ -21,3 +21,12 @@ export const toPhpWallClock = (date: Date = new Date()): Date => {
     const p = Object.fromEntries(formatter.formatToParts(date).map((x) => [x.type, x.value]));
     return new Date(Date.UTC(+p.year!, +p.month! - 1, +p.day!, +p.hour!, +p.minute!, +p.second!));
 };
+
+/**
+ * The inverse of toPhpWallClock: a timestamp read from a PHP-owned column (wall-clock time that Prisma
+ * presents as UTC) turned back into the real instant, e.g. for countdowns shown in the browser.
+ */
+export const fromPhpWallClock = (wall: Date): Date => {
+    const offsetMs = toPhpWallClock(wall).getTime() - wall.getTime();
+    return new Date(wall.getTime() - offsetMs);
+};

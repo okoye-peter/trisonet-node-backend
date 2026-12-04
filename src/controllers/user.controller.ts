@@ -13,6 +13,7 @@ import { bankAccountNameMatches } from "../utils/nameMatcher";
 import { addSmsJob, addOtpEmailJob } from '../queue';
 import StateMigrationService from '../services/state_migration.service';
 import { PatronAdminLinkService } from '../services/patron_admin_link.service';
+import { canUseCoop } from "../utils/coopAccess";
 import { hasPaidPatronActivation, getGroupPatronStatus, type GroupPatronStatus } from '../services/patron_activation';
 
 export const getUserReferrals = asyncHandler(async (req: any, res: Response, next: NextFunction) => {
@@ -98,8 +99,10 @@ export const getAuthUser = asyncHandler(async (req: any, res: Response, next: Ne
         && !!user.status
         && !user.blockedAt;
 
+    const canUseCooperative = canUseCoop(user);
+
     sendSuccess(res, 200, 'User fetched successfully', {
-        user: { ...user, wallets, patronPlan, patronActivated, isGroupPatron: groupStatus.isGroupPatron, isOrganizationLeader: groupStatus.isOrganizationLeader, isPendingLevel2Migration, canAccessAuction, state }
+        user: { ...user, wallets, patronPlan, patronActivated, isGroupPatron: groupStatus.isGroupPatron, isOrganizationLeader: groupStatus.isOrganizationLeader, isPendingLevel2Migration, canAccessAuction, canUseCooperative, state }
     });
 });
 

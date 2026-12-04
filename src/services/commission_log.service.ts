@@ -11,7 +11,8 @@ export type CommissionLogType =
     | 'super_admin'
     | 'school_compensation'
     | 'store_invite'
-    | 'order_refund';
+    | 'order_refund'
+    | 'coop_referral';
 
 export type CommissionLogStatus = 'success' | 'failed' | 'skipped';
 

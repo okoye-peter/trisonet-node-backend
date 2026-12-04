@@ -398,7 +398,7 @@ export class PatronAdminLinkService {
 
         const [fee, balance] = await Promise.all([this.activationFee(), this.patronageBalance(patron.id)]);
         if (balance < fee) {
-            throw new AppError('The selected patron has insufficient funds, please contact them to fund their patronage wallet to proceed with registration', 400);
+            throw new AppError('The selected patron has insufficient funds, please contact them to fund their patron wallet to proceed with registration', 400);
         }
 
         const access = await this.adminAccess(patron.id, balance, fee);
@@ -435,7 +435,7 @@ export class PatronAdminLinkService {
             data: { amount: { decrement: fee } },
         });
         if (charged.count === 0) {
-            throw new AppError('The selected patron has insufficient funds, please contact them to fund their patronage wallet to proceed with registration', 400);
+            throw new AppError('The selected patron has insufficient funds, please contact them to fund their patron wallet to proceed with registration', 400);
         }
 
         // Recorded under the top-level patron, who has no upline, so the activation-time
