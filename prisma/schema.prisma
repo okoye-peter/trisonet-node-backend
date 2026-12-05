@@ -22,7 +22,7 @@ model User {
   stateId                                                            BigInt?                          @map("state_id") @db.UnsignedBigInt
   // When the user used their one self-service state change (PHP migration owns this column)
   stateChangedAt                                                     DateTime?                        @map("state_changed_at") @db.Timestamp(0)
-  role                                                              Int                              @default(3)
+  role                                                               Int                              @default(3)
   accountState                                                       Int                              @default(1) @map("account_state")
   country                                                            String?                          @db.VarChar(255)
   // Linked from the country text above (PHP User saving hook / Node registration / CountrySeeder)
@@ -133,6 +133,9 @@ model User {
   influencerYearlyTopupsApproved                                     InfluencerYearlyTopup[]          @relation("IYTApprover")
   influencerYearlyTopups                                             InfluencerYearlyTopup[]          @relation("IYTUser")
   likes                                                              Like[]
+  reelLikes                                                          ReelLike[]
+  reelComments                                                       ReelComment[]
+  reelViews                                                          ReelView[]
   loansAsResolver                                                    Loan[]                           @relation("LoanResolver")
   loansAsUser                                                        Loan[]                           @relation("LoanUser")
   receivedMessages                                                   Message[]                        @relation("Receiver")
@@ -1605,21 +1608,21 @@ model PatronGroup {
 /// One admin member registration link per patron leader or patron group (PHP owns the migration:
 /// 2026_11_04_100000_create_patron_admin_links_table). See services/patron_admin_link.service.ts.
 model PatronAdminLink {
-  id             BigInt       @id @default(autoincrement()) @db.UnsignedBigInt
-  code           String       @unique(map: "patron_admin_links_code_unique") @db.VarChar(32)
-  patronLeaderId BigInt?      @unique(map: "patron_admin_links_patron_leader_id_unique") @map("patron_leader_id") @db.UnsignedBigInt
-  patronGroupId  BigInt?      @unique(map: "patron_admin_links_patron_group_id_unique") @map("patron_group_id") @db.UnsignedBigInt
-  status         Boolean      @default(true)
+  id              BigInt       @id @default(autoincrement()) @db.UnsignedBigInt
+  code            String       @unique(map: "patron_admin_links_code_unique") @db.VarChar(32)
+  patronLeaderId  BigInt?      @unique(map: "patron_admin_links_patron_leader_id_unique") @map("patron_leader_id") @db.UnsignedBigInt
+  patronGroupId   BigInt?      @unique(map: "patron_admin_links_patron_group_id_unique") @map("patron_group_id") @db.UnsignedBigInt
+  status          Boolean      @default(true)
   /// Admin may use half of a patron's slots per round (PHP migration 2026_11_07_100000)
-  roundSlots      Int?      @map("round_slots") @db.UnsignedInt
-  roundAdminQuota Int       @default(0) @map("round_admin_quota") @db.UnsignedInt
-  roundAdminUsed  Int       @default(0) @map("round_admin_used") @db.UnsignedInt
-  roundBaseCount  Int       @default(0) @map("round_base_count") @db.UnsignedInt
-  roundStartedAt  DateTime? @map("round_started_at") @db.Timestamp(0)
-  createdAt      DateTime?    @default(now()) @map("created_at") @db.Timestamp(0)
-  updatedAt      DateTime?    @updatedAt @map("updated_at") @db.Timestamp(0)
-  leader         User?        @relation("PatronAdminLinkLeader", fields: [patronLeaderId], references: [id], onDelete: Cascade, onUpdate: NoAction, map: "patron_admin_links_patron_leader_id_foreign")
-  patronGroup    PatronGroup? @relation(fields: [patronGroupId], references: [id], onDelete: Cascade, onUpdate: NoAction, map: "patron_admin_links_patron_group_id_foreign")
+  roundSlots      Int?         @map("round_slots") @db.UnsignedInt
+  roundAdminQuota Int          @default(0) @map("round_admin_quota") @db.UnsignedInt
+  roundAdminUsed  Int          @default(0) @map("round_admin_used") @db.UnsignedInt
+  roundBaseCount  Int          @default(0) @map("round_base_count") @db.UnsignedInt
+  roundStartedAt  DateTime?    @map("round_started_at") @db.Timestamp(0)
+  createdAt       DateTime?    @default(now()) @map("created_at") @db.Timestamp(0)
+  updatedAt       DateTime?    @updatedAt @map("updated_at") @db.Timestamp(0)
+  leader          User?        @relation("PatronAdminLinkLeader", fields: [patronLeaderId], references: [id], onDelete: Cascade, onUpdate: NoAction, map: "patron_admin_links_patron_leader_id_foreign")
+  patronGroup     PatronGroup? @relation(fields: [patronGroupId], references: [id], onDelete: Cascade, onUpdate: NoAction, map: "patron_admin_links_patron_group_id_foreign")
 
   @@map("patron_admin_links")
 }
@@ -1666,29 +1669,29 @@ model CoopLoanPlan {
 }
 
 model CoopMembership {
-  id                    BigInt               @id @default(autoincrement()) @db.UnsignedBigInt
-  userId                BigInt               @unique(map: "coop_memberships_user_id_unique") @map("user_id") @db.UnsignedBigInt
+  id                      BigInt                    @id @default(autoincrement()) @db.UnsignedBigInt
+  userId                  BigInt                    @unique(map: "coop_memberships_user_id_unique") @map("user_id") @db.UnsignedBigInt
   /// the active member who encouraged them to join; earns coop_referral_incentive_percent of the fee
-  referredBy            BigInt?              @map("referred_by") @db.UnsignedBigInt
-  occupation            String               @db.VarChar(255)
-  employerOrBusiness    String?              @map("employer_or_business") @db.VarChar(255)
-  monthlyIncome         Decimal?             @map("monthly_income") @db.Decimal(15, 2)
-  employmentStatus      String?              @map("employment_status") @db.VarChar(30)
-  residentialAddress    String               @map("residential_address") @db.Text
-  formData              Json?                @map("form_data")
-  status                CoopMembershipStatus @default(awaiting_payment)
-  rejectionReason       String?              @map("rejection_reason") @db.VarChar(255)
-  reviewedBy            BigInt?              @map("reviewed_by") @db.UnsignedBigInt
-  reviewedAt            DateTime?            @map("reviewed_at") @db.Timestamp(0)
-  feeAmount             Decimal?             @map("fee_amount") @db.Decimal(15, 2)
-  feePaidAt             DateTime?            @map("fee_paid_at") @db.Timestamp(0)
-  referralIncentiveAmount Decimal?           @map("referral_incentive_amount") @db.Decimal(15, 2)
-  referralIncentivePaidAt DateTime?          @map("referral_incentive_paid_at") @db.Timestamp(0)
-  createdAt             DateTime?            @default(now()) @map("created_at") @db.Timestamp(0)
-  updatedAt             DateTime?            @updatedAt @map("updated_at") @db.Timestamp(0)
-  locks                 CoopSavingsLock[]
-  payments              CoopPayment[]
-  guarantors            CoopMembershipGuarantor[]
+  referredBy              BigInt?                   @map("referred_by") @db.UnsignedBigInt
+  occupation              String                    @db.VarChar(255)
+  employerOrBusiness      String?                   @map("employer_or_business") @db.VarChar(255)
+  monthlyIncome           Decimal?                  @map("monthly_income") @db.Decimal(15, 2)
+  employmentStatus        String?                   @map("employment_status") @db.VarChar(30)
+  residentialAddress      String                    @map("residential_address") @db.Text
+  formData                Json?                     @map("form_data")
+  status                  CoopMembershipStatus      @default(awaiting_payment)
+  rejectionReason         String?                   @map("rejection_reason") @db.VarChar(255)
+  reviewedBy              BigInt?                   @map("reviewed_by") @db.UnsignedBigInt
+  reviewedAt              DateTime?                 @map("reviewed_at") @db.Timestamp(0)
+  feeAmount               Decimal?                  @map("fee_amount") @db.Decimal(15, 2)
+  feePaidAt               DateTime?                 @map("fee_paid_at") @db.Timestamp(0)
+  referralIncentiveAmount Decimal?                  @map("referral_incentive_amount") @db.Decimal(15, 2)
+  referralIncentivePaidAt DateTime?                 @map("referral_incentive_paid_at") @db.Timestamp(0)
+  createdAt               DateTime?                 @default(now()) @map("created_at") @db.Timestamp(0)
+  updatedAt               DateTime?                 @updatedAt @map("updated_at") @db.Timestamp(0)
+  locks                   CoopSavingsLock[]
+  payments                CoopPayment[]
+  guarantors              CoopMembershipGuarantor[]
 
   @@index([status], map: "coop_memberships_status_index")
   @@map("coop_memberships")
@@ -1768,29 +1771,29 @@ model CoopSavingsLock {
 }
 
 model CoopLoan {
-  id                BigInt              @id @default(autoincrement()) @db.UnsignedBigInt
-  lockId            BigInt              @map("lock_id") @db.UnsignedBigInt
-  userId            BigInt              @map("user_id") @db.UnsignedBigInt
-  amount            Decimal             @db.Decimal(15, 2)
-  lateFeePercent    Decimal             @default(0.00) @map("late_fee_percent") @db.Decimal(5, 2)
-  lateFeeAmount     Decimal             @default(0.00) @map("late_fee_amount") @db.Decimal(15, 2)
-  amountRepaid      Decimal             @default(0.00) @map("amount_repaid") @db.Decimal(15, 2)
+  id               BigInt              @id @default(autoincrement()) @db.UnsignedBigInt
+  lockId           BigInt              @map("lock_id") @db.UnsignedBigInt
+  userId           BigInt              @map("user_id") @db.UnsignedBigInt
+  amount           Decimal             @db.Decimal(15, 2)
+  lateFeePercent   Decimal             @default(0.00) @map("late_fee_percent") @db.Decimal(5, 2)
+  lateFeeAmount    Decimal             @default(0.00) @map("late_fee_amount") @db.Decimal(15, 2)
+  amountRepaid     Decimal             @default(0.00) @map("amount_repaid") @db.Decimal(15, 2)
   /// the cooperative balance: loan money paid out but not yet withdrawn to the bank
-  balance           Decimal             @default(0.00) @db.Decimal(15, 2)
-  status            CoopLoanStatus      @default(pending)
-  rejectionReason   String?             @map("rejection_reason") @db.VarChar(255)
-  reviewedBy        BigInt?             @map("reviewed_by") @db.UnsignedBigInt
-  reviewedAt        DateTime?           @map("reviewed_at") @db.Timestamp(0)
-  disbursedAt       DateTime?           @map("disbursed_at") @db.Timestamp(0)
-  dueAt             DateTime?           @map("due_at") @db.Timestamp(0)
-  lateFeeAppliedAt  DateTime?           @map("late_fee_applied_at") @db.Timestamp(0)
-  repaidAt          DateTime?           @map("repaid_at") @db.Timestamp(0)
-  createdAt         DateTime?           @default(now()) @map("created_at") @db.Timestamp(0)
-  updatedAt         DateTime?           @updatedAt @map("updated_at") @db.Timestamp(0)
-  lock              CoopSavingsLock     @relation(fields: [lockId], references: [id], onDelete: Restrict, onUpdate: NoAction, map: "coop_loans_lock_id_foreign")
-  repayments        CoopLoanRepayment[]
-  payments          CoopPayment[]
-  guarantors        CoopLoanGuarantor[]
+  balance          Decimal             @default(0.00) @db.Decimal(15, 2)
+  status           CoopLoanStatus      @default(pending)
+  rejectionReason  String?             @map("rejection_reason") @db.VarChar(255)
+  reviewedBy       BigInt?             @map("reviewed_by") @db.UnsignedBigInt
+  reviewedAt       DateTime?           @map("reviewed_at") @db.Timestamp(0)
+  disbursedAt      DateTime?           @map("disbursed_at") @db.Timestamp(0)
+  dueAt            DateTime?           @map("due_at") @db.Timestamp(0)
+  lateFeeAppliedAt DateTime?           @map("late_fee_applied_at") @db.Timestamp(0)
+  repaidAt         DateTime?           @map("repaid_at") @db.Timestamp(0)
+  createdAt        DateTime?           @default(now()) @map("created_at") @db.Timestamp(0)
+  updatedAt        DateTime?           @updatedAt @map("updated_at") @db.Timestamp(0)
+  lock             CoopSavingsLock     @relation(fields: [lockId], references: [id], onDelete: Restrict, onUpdate: NoAction, map: "coop_loans_lock_id_foreign")
+  repayments       CoopLoanRepayment[]
+  payments         CoopPayment[]
+  guarantors       CoopLoanGuarantor[]
 
   @@index([lockId], map: "coop_loans_lock_id_foreign")
   @@index([userId, status], map: "coop_loans_user_id_status_index")
@@ -2192,14 +2195,62 @@ model PrizeUser {
 }
 
 model Reel {
-  id                 BigInt       @id @default(autoincrement()) @db.UnsignedBigInt
-  url                String       @db.VarChar(255)
-  cloudinaryPublicId String       @map("cloudinary_public_id") @db.VarChar(255)
-  fileType           ReelFileType @map("file_type")
-  createdAt          DateTime?    @default(now()) @map("created_at") @db.Timestamp(0)
-  updatedAt          DateTime?    @updatedAt @map("updated_at") @db.Timestamp(0)
+  id                 BigInt        @id @default(autoincrement()) @db.UnsignedBigInt
+  url                String        @db.VarChar(255)
+  cloudinaryPublicId String        @map("cloudinary_public_id") @db.VarChar(255)
+  fileType           ReelFileType  @map("file_type")
+  caption            String?       @db.Text
+  createdAt          DateTime?     @default(now()) @map("created_at") @db.Timestamp(0)
+  updatedAt          DateTime?     @updatedAt @map("updated_at") @db.Timestamp(0)
+  likes              ReelLike[]
+  comments           ReelComment[]
+  views              ReelView[]
 
   @@map("reels")
+}
+
+/// Tables created by PHP migration 2026_12_05_120000_add_reel_engagement.
+model ReelLike {
+  id        BigInt    @id @default(autoincrement()) @db.UnsignedBigInt
+  reelId    BigInt    @map("reel_id") @db.UnsignedBigInt
+  userId    BigInt    @map("user_id") @db.UnsignedBigInt
+  createdAt DateTime? @default(now()) @map("created_at") @db.Timestamp(0)
+  updatedAt DateTime? @updatedAt @map("updated_at") @db.Timestamp(0)
+  reel      Reel      @relation(fields: [reelId], references: [id], onDelete: Cascade, onUpdate: NoAction, map: "reel_likes_reel_id_foreign")
+  user      User      @relation(fields: [userId], references: [id], onDelete: Cascade, onUpdate: NoAction, map: "reel_likes_user_id_foreign")
+
+  @@unique([reelId, userId], map: "reel_likes_reel_id_user_id_unique")
+  @@index([userId], map: "reel_likes_user_id_foreign")
+  @@map("reel_likes")
+}
+
+model ReelComment {
+  id        BigInt    @id @default(autoincrement()) @db.UnsignedBigInt
+  reelId    BigInt    @map("reel_id") @db.UnsignedBigInt
+  userId    BigInt    @map("user_id") @db.UnsignedBigInt
+  comment   String    @db.VarChar(500)
+  createdAt DateTime? @default(now()) @map("created_at") @db.Timestamp(0)
+  updatedAt DateTime? @updatedAt @map("updated_at") @db.Timestamp(0)
+  reel      Reel      @relation(fields: [reelId], references: [id], onDelete: Cascade, onUpdate: NoAction, map: "reel_comments_reel_id_foreign")
+  user      User      @relation(fields: [userId], references: [id], onDelete: Cascade, onUpdate: NoAction, map: "reel_comments_user_id_foreign")
+
+  @@index([reelId, createdAt], map: "reel_comments_reel_id_created_at_index")
+  @@index([userId], map: "reel_comments_user_id_foreign")
+  @@map("reel_comments")
+}
+
+model ReelView {
+  id        BigInt    @id @default(autoincrement()) @db.UnsignedBigInt
+  reelId    BigInt    @map("reel_id") @db.UnsignedBigInt
+  userId    BigInt    @map("user_id") @db.UnsignedBigInt
+  createdAt DateTime? @default(now()) @map("created_at") @db.Timestamp(0)
+  updatedAt DateTime? @updatedAt @map("updated_at") @db.Timestamp(0)
+  reel      Reel      @relation(fields: [reelId], references: [id], onDelete: Cascade, onUpdate: NoAction, map: "reel_views_reel_id_foreign")
+  user      User      @relation(fields: [userId], references: [id], onDelete: Cascade, onUpdate: NoAction, map: "reel_views_user_id_foreign")
+
+  @@unique([reelId, userId], map: "reel_views_reel_id_user_id_unique")
+  @@index([userId], map: "reel_views_user_id_foreign")
+  @@map("reel_views")
 }
 
 model LaravelMigration {
