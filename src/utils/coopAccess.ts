@@ -3,9 +3,10 @@
  *
  * COOP_FEATURE_USERS is a comma-separated list. A number matches a user id; anything else matches a username.
  * Prefer ids: usernames aren't unique (the constraint was dropped), so a username lets in every account that has it.
- * "*" opens it to everyone. Unset means "dev_user" only, so a deploy that forgets the variable stays closed.
+ * "*" opens it to everyone. Unset also means everyone (opened to all customers on 2026-12-05);
+ * set a list such as "dev_user" to close it again. Infants and non-customers are still kept out elsewhere.
  */
-const DEFAULT_USERS = "dev_user";
+const DEFAULT_USERS = "*";
 
 function allowList(): { all: boolean; ids: Set<string>; usernames: Set<string> } {
     const raw = (process.env.COOP_FEATURE_USERS ?? DEFAULT_USERS).trim();
