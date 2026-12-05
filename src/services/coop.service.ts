@@ -429,9 +429,18 @@ async function payReferralIncentive(tx: Prisma.TransactionClient, membershipId: 
 
 /** One deposit into a savings plan. channel: how it was paid; status pending = Paga hasn't confirmed it yet. */
 function serializeDeposit(d: CoopPaymentRow) {
+    const amount = toNumber(d.amount);
+    // What the partner was asked to pay on top of their savings: Paga's card fee, or whatever the
+    // virtual account added for a bank transfer.
+    const init = (d.payload as any)?.init;
+    const asked = Number(d.channel === "card" ? init?.chargeAmount : init?.accountDetail?.amount);
+    const processingFee = Number.isFinite(asked) && asked > amount ? round2(asked - amount) : 0;
+    const totalPaid = d.status === "paid" && d.amountReceived !== null ? toNumber(d.amountReceived) : round2(amount + processingFee);
     return {
         id: d.id,
-        amount: toNumber(d.amount),
+        amount,
+        processingFee,
+        totalPaid,
         type: d.purpose === "lock_topup" ? "topup" : "deposit",
         channel: d.channel,
         status: d.status === "paid" ? "paid" : "pending",
