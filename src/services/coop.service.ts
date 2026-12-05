@@ -984,7 +984,7 @@ export class CoopService {
         await prisma.$transaction(async (tx) => {
             await notify(tx, userId, "Cooperative plan joined",
                 `You've joined the ${plan.name} plan. Save any amount, as often as you like, until ${fromPhpWallClock(maturesAt).toLocaleDateString("en-NG", { dateStyle: "medium", timeZone: "Africa/Lagos" })}. ` +
-                `Then you can borrow ${toNumber(plan.loanMultiplier)} times what you saved, or withdraw your savings to your bank.`);
+                `Then you could be eligible for a loan of up to ${toNumber(plan.loanMultiplier)} times what you saved, or you can withdraw your savings to your bank.`);
         });
         return { lock: serializeLock(lock) };
     }
@@ -1004,24 +1004,22 @@ export class CoopService {
     }
 
     /**
-     * Leaves the current plan while nothing has been saved in it, e.g. to pick a different plan. Not allowed once
-     * money is saved (it stays until the period ends) or while a deposit is still being confirmed.
+     * Drops a leftover plan from the old flow that was still waiting for its first deposit (never paid, so never
+     * really joined). A joined plan can't be left: partners stay on it until the saving period ends (client rule,
+     * 2026-12-05). After that, a plan with nothing saved is closed through withdrawSavings instead.
      */
     static async leavePlan(user: any) {
         const userId = BigInt(user.id);
         return prisma.$transaction(async (tx) => {
             await tx.$queryRaw`SELECT id FROM coop_savings_locks WHERE open_user_id = ${userId} FOR UPDATE`;
             const lock = await tx.coopSavingsLock.findUnique({ where: { openUserId: userId } });
-            if (!lock || !["pending_deposit", "locked", "matured"].includes(lock.status)) throw new AppError("You have no plan you can leave.", 400);
-            if (lock.status !== "pending_deposit" && toNumber(lock.lockAmount) > 0) {
-                throw new AppError("You have savings in this plan, so you can't leave it before the saving period ends.", 400);
+            if (lock?.status === "locked") {
+                throw new AppError("You can't leave a plan before its saving period ends.", 400);
             }
-            const inFlight = await tx.coopPayment.count({
-                where: { lockId: lock.id, status: "pending", createdAt: { gte: new Date(Date.now() - RECONCILE_WINDOW_HOURS * 3_600_000) } },
-            });
-            if (inFlight && lock.status !== "pending_deposit") {
-                throw new AppError("A deposit into this plan is still being confirmed. Try again once it has been.", 400);
+            if (lock?.status === "matured" && toNumber(lock.lockAmount) <= 0) {
+                throw new AppError("Your saving period has ended. Use Close plan to finish it.", 400);
             }
+            if (lock?.status !== "pending_deposit") throw new AppError("You have no plan you can leave.", 400);
             await tx.coopSavingsLock.update({ where: { id: lock.id }, data: { status: "abandoned", openUserId: null, closedAt: toPhpWallClock() } });
             return { left: true };
         });
