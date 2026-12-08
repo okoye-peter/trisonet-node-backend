@@ -227,15 +227,45 @@ function serializeMembership(m: Prisma.CoopMembershipGetPayload<{}> | null, refe
     };
 }
 
-function serializePlan(p: Prisma.CoopLoanPlanGetPayload<{}>) {
+/** Today's date in Lagos, "YYYY-MM-DD". Registration dates are Lagos dates. */
+const lagosToday = () => new Date().toLocaleDateString("en-CA", { timeZone: "Africa/Lagos" });
+/** A DATE column comes back as UTC midnight of that day. */
+const dateOnly = (d: Date | null | undefined) => (d ? d.toISOString().slice(0, 10) : null);
+const nairaText = (n: number) => `₦${n.toLocaleString("en-NG")}`;
+/** Smallest saving payment (savingsAmount in coop.validation.ts). */
+const MIN_SAVINGS_PAYMENT = 100;
+
+type PlanRow = Prisma.CoopLoanPlanGetPayload<{}>;
+
+/** Fixed-loan plan (client rule 2026-12-08): save savingsPercent of loanAmount in full to qualify. */
+function requiredSavingsFor(p: { loanAmount: Prisma.Decimal | null; savingsPercent: Prisma.Decimal | null }) {
+    if (p.loanAmount === null || p.savingsPercent === null) return null;
+    return round2((toNumber(p.loanAmount) * toNumber(p.savingsPercent)) / 100);
+}
+
+function registrationState(p: PlanRow, today = lagosToday()): "upcoming" | "open" | "closed" {
+    const opens = dateOnly(p.registrationOpensOn);
+    const closes = dateOnly(p.registrationClosesOn);
+    if (opens && opens > today) return "upcoming";
+    if (closes && closes < today) return "closed";
+    return "open";
+}
+
+function serializePlan(p: PlanRow) {
     return {
         id: p.id,
         name: p.name,
         description: p.description,
         lockDurationDays: p.lockDurationDays,
         loanMultiplier: toNumber(p.loanMultiplier),
+        loanAmount: toNumber(p.loanAmount),
+        savingsPercent: toNumber(p.savingsPercent),
+        requiredSavings: requiredSavingsFor(p) ?? 0,
         repaymentDurationDays: p.repaymentDurationDays,
         lateFeePercent: toNumber(p.lateFeePercent),
+        registrationOpensOn: dateOnly(p.registrationOpensOn),
+        registrationClosesOn: dateOnly(p.registrationClosesOn),
+        registrationState: registrationState(p),
     };
 }
 
@@ -252,6 +282,12 @@ function serializeLock(l: LockRow | null) {
         lockDurationDays: l.lockDurationDays,
         loanMultiplier: toNumber(l.loanMultiplier),
         loanAmount: toNumber(l.loanAmount),
+        // Fixed-loan plans only (null on older "x savings" plans): the loan on offer, and what must be saved for it.
+        targetLoanAmount: l.targetLoanAmount === null ? null : toNumber(l.targetLoanAmount),
+        savingsPercent: l.savingsPercent === null ? null : toNumber(l.savingsPercent),
+        requiredSavings: l.requiredSavings === null ? null : toNumber(l.requiredSavings),
+        /** Saved enough for the loan (always true on older plans that saved anything). */
+        qualifies: l.requiredSavings === null ? toNumber(l.lockAmount) > 0 : toNumber(l.lockAmount) + 0.005 >= toNumber(l.requiredSavings),
         repaymentDurationDays: l.repaymentDurationDays,
         lateFeePercent: toNumber(l.lateFeePercent),
         // stored as Lagos wall-clock time; sent as real instants so the browser can count down
@@ -474,7 +510,14 @@ export class CoopService {
         // Past plans are loaded separately and paginated (history()); here we only say whether there are any.
         const [plans, openLock, pastPlanCount] = isMember
             ? await Promise.all([
-                prisma.coopLoanPlan.findMany({ where: { isActive: true, deletedAt: null }, orderBy: { lockDurationDays: "asc" } }),
+                // Joinable now or later: fixed-loan plans whose registration hasn't closed. Upcoming ones show their opening date.
+                prisma.coopLoanPlan.findMany({
+                    where: {
+                        isActive: true, deletedAt: null, loanAmount: { not: null }, savingsPercent: { not: null },
+                        OR: [{ registrationClosesOn: null }, { registrationClosesOn: { gte: new Date(`${lagosToday()}T00:00:00Z`) } }],
+                    },
+                    orderBy: [{ lockDurationDays: "asc" }, { loanAmount: "asc" }],
+                }),
                 prisma.coopSavingsLock.findUnique({ where: { openUserId: userId } }),
                 prisma.coopSavingsLock.count({ where: { userId, status: { in: PAST_LOCK_STATUSES } } }),
             ])
@@ -936,8 +979,9 @@ export class CoopService {
 
     /**
      * Joins a plan without any deposit. The plan's terms are copied onto the member's savings plan and its saving
-     * period starts now. They can then add fresh Paga money any time until it ends (topUpLock); the loan is
-     * always their total savings times the plan's multiplier. One plan at a time.
+     * period starts now. They can then add fresh Paga money any time until it ends (topUpLock), up to the plan's
+     * required savings. All or nothing: only a member who saved it in full can request the plan's fixed loan.
+     * Only while the plan's registration window is open. One plan at a time.
      */
     static async joinPlan(user: any, planId: bigint) {
         assertEligible(user);
@@ -947,7 +991,14 @@ export class CoopService {
         if (membership?.status !== "active") throw new AppError("Only cooperative members can join a plan.", 403);
 
         const plan = await prisma.coopLoanPlan.findFirst({ where: { id: planId, isActive: true, deletedAt: null } });
-        if (!plan) throw new AppError("This plan is not available.", 404);
+        const requiredSavings = plan ? requiredSavingsFor(plan) : null;
+        // Older "x savings" plans take no new partners until an admin gives them a loan amount.
+        if (!plan || requiredSavings === null) throw new AppError("This plan is not available.", 404);
+        const registration = registrationState(plan);
+        if (registration === "upcoming") {
+            throw new AppError(`Registration for this plan opens on ${formatDay(plan.registrationOpensOn!)}.`, 400);
+        }
+        if (registration === "closed") throw new AppError("Registration for this plan has closed.", 400);
 
         const current = await prisma.coopSavingsLock.findUnique({ where: { openUserId: userId } });
         if (current && current.status !== "pending_deposit") {
@@ -976,7 +1027,11 @@ export class CoopService {
                     lockAmount: 0,
                     lockDurationDays: plan.lockDurationDays,
                     loanMultiplier: plan.loanMultiplier,
+                    // Becomes targetLoanAmount once they've saved requiredSavings (see settle).
                     loanAmount: 0,
+                    targetLoanAmount: plan.loanAmount,
+                    savingsPercent: plan.savingsPercent,
+                    requiredSavings,
                     repaymentDurationDays: plan.repaymentDurationDays,
                     lateFeePercent: plan.lateFeePercent,
                     lockedAt: now,
@@ -992,8 +1047,8 @@ export class CoopService {
 
         await prisma.$transaction(async (tx) => {
             await notify(tx, userId, "Cooperative plan joined",
-                `You've joined the ${plan.name} plan. Save any amount, as often as you like, until ${fromPhpWallClock(maturesAt).toLocaleDateString("en-NG", { dateStyle: "medium", timeZone: "Africa/Lagos" })}. ` +
-                `Then you could be eligible for a loan of up to ${toNumber(plan.loanMultiplier)} times what you saved, or you can withdraw your savings to your bank.`);
+                `You've joined the ${plan.name} plan. Save ${nairaText(requiredSavings)} in total, in as many payments as you like, by ${fromPhpWallClock(maturesAt).toLocaleDateString("en-NG", { dateStyle: "medium", timeZone: "Africa/Lagos" })}. ` +
+                `If you save the full amount, you could be eligible for a loan of up to ${nairaText(toNumber(plan.loanAmount))}. Otherwise you can withdraw your savings to your bank.`);
         });
         return { lock: serializeLock(lock) };
     }
@@ -1008,6 +1063,15 @@ export class CoopService {
         if (!lock || lock.status === "pending_deposit") throw new AppError("Join a plan first.", 400);
         if (lock.status !== "locked" || !lock.maturesAt || lock.maturesAt <= toPhpWallClock()) {
             throw new AppError("This plan's saving period has ended, so you can't add money to it any more.", 400);
+        }
+        if (lock.requiredSavings !== null) {
+            // Fixed-loan plan: no point saving past what the loan needs. Checked against confirmed savings only, since
+            // most unfinished payments are just abandoned; one confirmed after the target is reached is still kept.
+            const remaining = round2(toNumber(lock.requiredSavings) - toNumber(lock.lockAmount));
+            if (remaining <= 0) throw new AppError(`You've already saved the full ${nairaText(toNumber(lock.requiredSavings))} for this plan.`, 400);
+            // Payments start at ₦100, so someone short by less than that may pay ₦100 to finish.
+            const most = Math.max(remaining, MIN_SAVINGS_PAYMENT);
+            if (round2(amount) > most) throw new AppError(`You only need to save ${nairaText(remaining)} more on this plan.`, 400);
         }
         return this.startPayment(user, "lock_topup", round2(amount), channel, { membershipId: lock.membershipId, lockId: lock.id });
     }
@@ -1150,6 +1214,11 @@ export class CoopService {
             if (lock.status === "loan_requested") throw new AppError("You have already requested this loan.", 400);
             if (lock.status !== "matured") throw new AppError("You can't request a loan right now.", 400);
             // Joining needs no deposit, so a plan can end with nothing saved: there is no loan to give.
+            if (lock.requiredSavings !== null && toNumber(lock.lockAmount) + 0.005 < toNumber(lock.requiredSavings)) {
+                throw new AppError(
+                    `This plan's loan needs ${nairaText(toNumber(lock.requiredSavings))} saved, and you saved ${nairaText(toNumber(lock.lockAmount))}, so you can't request it. ` +
+                    `You can withdraw your savings to your bank instead.`, 400);
+            }
             if (toNumber(lock.loanAmount) <= 0) throw new AppError("You didn't save anything on this plan, so there's no loan to request. Close it and join a plan again.", 400);
 
             const { count } = await tx.coopSavingsLock.updateMany({
@@ -1407,6 +1476,12 @@ export class CoopService {
                         `The saving period of your ${lock.planName} plan has ended, but nothing was saved in it. Close it on the Cooperative page to join another plan.`);
                     return;
                 }
+                if (fresh.requiredSavings !== null && toNumber(fresh.lockAmount) + 0.005 < toNumber(fresh.requiredSavings)) {
+                    await notify(tx, lock.userId, "Cooperative saving period ended",
+                        `The saving period of your ${lock.planName} plan has ended. You saved ${nairaText(toNumber(fresh.lockAmount))} of the ${nairaText(toNumber(fresh.requiredSavings))} ` +
+                        `needed for its loan, so you can't request the loan. You can withdraw your savings to your bank on the Cooperative page.`);
+                    return;
+                }
                 await notify(tx, lock.userId, "Cooperative saving period ended",
                     `The saving period of your ${lock.planName} plan has ended. You can now request your ₦${toNumber(fresh.loanAmount).toLocaleString("en-NG")} loan ` +
                     `(you'll need ${MIN_GUARANTORS} cooperative members to guarantee it), or withdraw your ₦${toNumber(fresh.lockAmount).toLocaleString("en-NG")} savings to your bank.`);
@@ -1634,7 +1709,10 @@ export class CoopService {
                         data: {
                             status: "locked", openUserId: payment.userId, lockedAt: now, maturesAt, closedAt: null,
                             // the amount paid, which may not be the last amount they typed
-                            lockAmount: expected, loanAmount: round2(expected * toNumber(lock.loanMultiplier)),
+                            lockAmount: expected,
+                            loanAmount: lock.requiredSavings === null
+                                ? round2(expected * toNumber(lock.loanMultiplier))
+                                : expected + 0.005 >= toNumber(lock.requiredSavings) ? lock.targetLoanAmount! : 0,
                         },
                     });
                     if (!locked.count || !(await finish("paid"))) return { status: "already_processed" };
@@ -1651,7 +1729,10 @@ export class CoopService {
                     // settle together all count (MySQL assigns left to right: the loan is worked out from the old total).
                     const added = await tx.$executeRaw`
                         UPDATE coop_savings_locks
-                        SET loan_amount = ROUND((lock_amount + ${payment.amount}) * loan_multiplier, 2),
+                        SET loan_amount = CASE
+                                WHEN required_savings IS NULL THEN ROUND((lock_amount + ${payment.amount}) * loan_multiplier, 2)
+                                WHEN lock_amount + ${payment.amount} + 0.005 >= required_savings THEN target_loan_amount
+                                ELSE 0 END,
                             lock_amount = lock_amount + ${payment.amount}
                         WHERE id = ${payment.lockId} AND status IN ('locked', 'matured')`;
                     if (!added) {
@@ -1664,8 +1745,12 @@ export class CoopService {
 
                     const lock = await tx.coopSavingsLock.findUniqueOrThrow({ where: { id: payment.lockId! } });
                     await notify(tx, payment.userId, "Cooperative savings received",
-                        `₦${expected.toLocaleString("en-NG")} has been added to your ${lock.planName} plan. You've now saved ₦${toNumber(lock.lockAmount).toLocaleString("en-NG")}, ` +
-                        `and can request a ₦${toNumber(lock.loanAmount).toLocaleString("en-NG")} loan when the saving period ends.`);
+                        `₦${expected.toLocaleString("en-NG")} has been added to your ${lock.planName} plan. You've now saved ₦${toNumber(lock.lockAmount).toLocaleString("en-NG")}` +
+                        (lock.requiredSavings === null
+                            ? `, and can request a ₦${toNumber(lock.loanAmount).toLocaleString("en-NG")} loan when the saving period ends.`
+                            : toNumber(lock.loanAmount) > 0
+                                ? `, the full amount for this plan. When the saving period ends you could be eligible for a loan of up to ${nairaText(toNumber(lock.loanAmount))}.`
+                                : ` of the ${nairaText(toNumber(lock.requiredSavings))} needed for this plan's loan.`));
                     pagaLogger.info(`[coop] ${reference}: lock ${lock.id} topped up by ${expected} to ${lock.lockAmount} (${source})`);
                     return { status: "ok" };
                 }

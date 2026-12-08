@@ -1657,6 +1657,13 @@ model CoopLoanPlan {
   loanMultiplier        Decimal           @default(1.00) @map("loan_multiplier") @db.Decimal(5, 2)
   repaymentDurationDays Int               @map("repayment_duration_days") @db.UnsignedInt
   lateFeePercent        Decimal           @default(0.00) @map("late_fee_percent") @db.Decimal(5, 2)
+  /// fixed loan offered (client rule 2026-12-08); NULL on older multiplier plans, which take no new partners
+  loanAmount            Decimal?          @map("loan_amount") @db.Decimal(15, 2)
+  /// % of loanAmount the partner must save in full to qualify (all or nothing)
+  savingsPercent        Decimal?          @map("savings_percent") @db.Decimal(5, 2)
+  /// Lagos dates, both inclusive; NULL = no limit
+  registrationOpensOn   DateTime?         @map("registration_opens_on") @db.Date
+  registrationClosesOn  DateTime?         @map("registration_closes_on") @db.Date
   isActive              Boolean           @default(true) @map("is_active")
   createdBy             BigInt?           @map("created_by") @db.UnsignedBigInt
   updatedBy             BigInt?           @map("updated_by") @db.UnsignedBigInt
@@ -1744,11 +1751,15 @@ model CoopSavingsLock {
   /// user_id while the lock is open, NULL once closed: one open lock per user, enforced by the DB
   openUserId            BigInt?        @unique(map: "coop_savings_locks_open_user_id_unique") @map("open_user_id") @db.UnsignedBigInt
   planName              String         @map("plan_name") @db.VarChar(255)
-  /// total saved so far (deposit + top-ups); loanAmount is always this x loanMultiplier
+  /// total saved so far (deposit + top-ups). Older locks (requiredSavings NULL): loanAmount = this x loanMultiplier.
+  /// Fixed-loan locks: loanAmount is 0 until this reaches requiredSavings, then targetLoanAmount.
   lockAmount            Decimal        @map("lock_amount") @db.Decimal(15, 2)
   lockDurationDays      Int            @map("lock_duration_days") @db.UnsignedInt
   loanMultiplier        Decimal        @default(1.00) @map("loan_multiplier") @db.Decimal(5, 2)
   loanAmount            Decimal        @map("loan_amount") @db.Decimal(15, 2)
+  targetLoanAmount      Decimal?       @map("target_loan_amount") @db.Decimal(15, 2)
+  savingsPercent        Decimal?       @map("savings_percent") @db.Decimal(5, 2)
+  requiredSavings       Decimal?       @map("required_savings") @db.Decimal(15, 2)
   repaymentDurationDays Int            @map("repayment_duration_days") @db.UnsignedInt
   lateFeePercent        Decimal        @default(0.00) @map("late_fee_percent") @db.Decimal(5, 2)
   status                CoopLockStatus @default(pending_deposit)
