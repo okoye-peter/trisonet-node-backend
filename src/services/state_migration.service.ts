@@ -70,15 +70,12 @@ export default class StateMigrationService {
     }
 
     /**
-     * Resolves the state picked at registration. A state is only required when the
-     * admin has created states for the user's country.
+     * Resolves the state sent at registration, if any. The client asked (2026-12-08) for the state to be
+     * taken off the sign-up form, so it is optional: a partner without one picks it later from the
+     * dashboard popup (setStateForUser), the same as partners who sign up through PHP.
      */
     static async resolveRegistrationState(stateId: string | null | undefined, countryId: bigint | null) {
-        if (!stateId) {
-            const hasStates = countryId ? await prisma.state.count({ where: { countryId } }) : 0;
-            if (hasStates) throw new AppError("Please select your state", 400);
-            return null;
-        }
+        if (!stateId) return null;
 
         const state = countryId ? await prisma.state.findFirst({ where: { id: BigInt(stateId), countryId } }) : null;
         if (!state) throw new AppError("The selected state does not belong to the selected country", 400);

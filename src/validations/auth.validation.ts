@@ -8,7 +8,7 @@ export const registerSchema = z.object({
         phone: z.string({ error: 'phone is required' }).min(10, 'phone number must be at least 10 digits long').max(15, 'phone number must be at most 15 digits long'),
         region_id: z.string({ error: 'region is required' }).regex(/^\d+$/, 'Please select a valid region'),
         country: z.string({ error: 'country is required' }).min(1, 'country is required'),
-        // Required only when the admin has created states for the country - checked in createUser.
+        // Optional: no longer asked at signup (client, 2026-12-08); partners pick it later from the dashboard.
         state_id: z.string().regex(/^\d+$/, 'invalid state').nullish(),
         // Not asked at signup any more; partners add it later from the dashboard popup or profile.
         // Still accepted (and validated) if a client sends it.
