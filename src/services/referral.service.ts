@@ -93,7 +93,17 @@ export async function handleReferral(
             return result;
         }
 
-        // Referral is neither customer nor influencer
+        // Referral is a patron (leader or facilitator link): like PHP, the house account is the referrer.
+        // handleAdultSponsorship then charges the patron and records the customer under them.
+        if (ref.role === ROLES.PATRON) {
+            const defaultQuery: Record<string, unknown> = { email: 'triunejobs@gmail.com' };
+            if (customerRole) defaultQuery.role = customerRole;
+            const defaultUser = await prisma.user.findFirst({ where: defaultQuery, select: { id: true } });
+            result.referralId = defaultUser?.id ?? null;
+            return result;
+        }
+
+        // Referral is neither customer, influencer nor patron
         return result;
     }
 

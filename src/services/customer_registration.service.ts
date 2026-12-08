@@ -28,11 +28,15 @@ interface UserRequestData {
 }
 
 export const createUser = async (data: UserRequestData) => {
-    const { name, email, phone, region_id, country, state_id, next_of_kin_name, next_of_kin_phone, password, confirm_password, referral_id, picture_url } = data;
+    const { region_id, country, state_id, next_of_kin_name, next_of_kin_phone, password, picture_url } = data;
     let { activation_code } = data;
-    const username = data.username?.toLowerCase();
-    if (name.split(' ').length == 1) {
-        throw new Error('Please provide your full name');
+    const name = (data.name ?? '').trim().replace(/\s+/g, ' ');
+    const email = (data.email ?? '').trim();
+    const phone = (data.phone ?? '').trim();
+    const username = (data.username ?? '').trim().toLowerCase();
+    const referral_id = (data.referral_id ?? '').trim();
+    if (name.split(' ').length < 2) {
+        throw new AppError('Please provide your full name (first and last name)', 400);
     }
 
     // Admin member link (?ref=adm_...): the patron's patronage wallet pays for activation,
@@ -44,9 +48,18 @@ export const createUser = async (data: UserRequestData) => {
     const countryId = await StateMigrationService.resolveCountryId(country);
 
     const [existingUser, activationCard, regionLimitReached, referral, hashedPassword, stateId] = await Promise.all([
+        // Same rule as PHP: a username can't be reused by anyone (it is the referral code), but an email or
+        // phone is only taken if another live customer has it; deleted accounts, patrons, sponsors etc. don't block.
         prisma.user.findFirst({
-            where: { OR: [{ email }, { username }, { phone }] },
-            select: { email: true, username: true, phone: true },
+            where: {
+                deletedAt: null,
+                OR: [
+                    { username },
+                    { role: ROLES.CUSTOMER, email },
+                    { role: ROLES.CUSTOMER, phone },
+                ],
+            },
+            select: { email: true, username: true, phone: true, role: true },
         }),
         activation_code
             ? prisma.activationCard.findFirst({
@@ -64,9 +77,10 @@ export const createUser = async (data: UserRequestData) => {
     ]);
 
     if (existingUser) {
-        if (existingUser.email === email) throw new Error('Email already in use');
-        if (existingUser.username === username) throw new Error('Username already in use');
-        if (existingUser.phone === phone) throw new Error('Phone number already in use');
+        const isCustomer = existingUser.role === ROLES.CUSTOMER;
+        if (isCustomer && existingUser.email?.toLowerCase() === email.toLowerCase()) throw new AppError('Email already in use', 400);
+        if (existingUser.username?.toLowerCase() === username) throw new AppError('Username already in use', 400);
+        if (isCustomer && existingUser.phone === phone) throw new AppError('Phone number already in use', 400);
     }
 
     if (activation_code) {
@@ -90,15 +104,18 @@ export const createUser = async (data: UserRequestData) => {
     // Slots are shared across infant and adult registrations under the same link.
     // Referrers who have migrated to level 2 get a much higher target (2000), counted from
     // their own migratedAt date instead of the global new-system start date.
-    if (referral.referralId && !adminLink) {
-        const referrer = await prisma.user.findUnique({
+    // Like PHP's referralSlotError, this only applies to a partner's own link: influencer and patron links make
+    // the house account the referrer, and counting the house account's sign-ups blocked every one of them.
+    const referrer = referral.referralId && !adminLink
+        ? await prisma.user.findUnique({
             where: { id: referral.referralId },
-            select: { level: true, migratedAt: true },
-        });
-
-        const isMigrated = (referrer?.level ?? 0) >= 2 && referrer?.migratedAt != null;
+            select: { level: true, migratedAt: true, username: true },
+        })
+        : null;
+    if (referrer && referral_id && referrer.username?.toLowerCase() === referral_id.toLowerCase()) {
+        const isMigrated = (referrer.level ?? 0) >= 2 && referrer.migratedAt != null;
         const target = isMigrated ? MIGRATED_REFERRAL_TARGET : NEW_REFERRAL_SYSTEM.target;
-        const startDate = isMigrated ? referrer!.migratedAt! : NEW_REFERRAL_SYSTEM.start_date;
+        const startDate = isMigrated ? referrer.migratedAt! : NEW_REFERRAL_SYSTEM.start_date;
 
         const salesSinceStart = await prisma.user.count({
             where: {
@@ -110,7 +127,7 @@ export const createUser = async (data: UserRequestData) => {
         });
         if (salesSinceStart >= target) {
             const startDateStr = startDate.toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: 'numeric' });
-            throw new Error(`The partnership link used is exhausted and can't be used again as of ${startDateStr}`);
+            throw new AppError(`The partnership link used is exhausted and can't be used again as of ${startDateStr}`, 400);
         }
     }
 
@@ -202,7 +219,7 @@ export const createUser = async (data: UserRequestData) => {
         });
     } catch (err) {
         if (err instanceof Prisma.PrismaClientKnownRequestError && err.code === 'P2002') {
-            throw new Error('An account with this email, username, or phone number already exists');
+            throw new AppError('An account with this email, username, or phone number already exists', 400);
         }
         throw err;
     }
@@ -216,7 +233,7 @@ export const createUser = async (data: UserRequestData) => {
  */
 export const DEACTIVATED_PATRON_LINK_ERROR = 'This registration link has been deactivated. Please contact the patron who shared it.';
 const assertPatronLinkActive = (patron: { isDeactivated?: boolean | null }) => {
-    if (patron.isDeactivated) throw new Error(DEACTIVATED_PATRON_LINK_ERROR);
+    if (patron.isDeactivated) throw new AppError(DEACTIVATED_PATRON_LINK_ERROR, 400);
 };
 
 /** Patron-referred signups use the house account as referrer, same as PHP. */
@@ -265,7 +282,7 @@ export const handleAdultSponsorship = async (userId: bigint, username: string | 
         data: { amount: { decrement: activationFee } },
     });
     if (charged.count === 0) {
-        throw new Error('The selected patron has insufficient funds, please contact them to fund their patron wallet to proceed with registration');
+        throw new AppError('The selected patron has insufficient funds, please contact them to fund their patron wallet to proceed with registration', 400);
     }
 
     // Recorded under the top-level patron (no upline), so the activation-time patron block logs "skipped"
@@ -329,7 +346,7 @@ export const handlePatron = async (patronId: string | null | undefined, user: Pi
     const patronageWallet = patron.wallets.find((w: any) => w.type === WalletType.patronage);
 
     if (!patronageWallet || Number(patronageWallet.amount) < amount) {
-        throw new Error('The selected patron has insufficient funds, please contact them to fund their patron wallet to proceed with registration');
+        throw new AppError('The selected patron has insufficient funds, please contact them to fund their patron wallet to proceed with registration', 400);
     }
 
     await tx.wallet.update({

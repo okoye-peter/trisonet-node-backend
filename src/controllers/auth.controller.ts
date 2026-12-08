@@ -29,31 +29,9 @@ const PHP_HOSTED_LOGIN_MESSAGE =
 
 export const register = asyncHandler(
   async (req: Request, res: Response, next: NextFunction) => {
-    const userData = req.body;
-
-    const existingUser = await prisma.user.findFirst({
-      where: {
-        OR: [
-            { email: userData.email?.toLowerCase() },
-            { username: userData.username?.toLowerCase() },
-            { phone: userData.phone }
-        ]
-      },
-    });
-    if (existingUser) {
-      if (existingUser.email == userData.email)
-        return next(new AppError("Email already in use", 400));
-
-      if (existingUser.username?.toLowerCase() === userData.username?.toLowerCase())
-        return next(new AppError("Username already in use", 400));
-
-      if (existingUser.phone == userData.phone)
-        return next(new AppError("Phone number already in use", 400));
-    
-
-    }
-
-    await createUser(userData);
+    // createUser checks email/username/phone with the same rules as PHP (deleted accounts and
+    // non-customer roles don't block an email or phone), so there's no separate check here.
+    await createUser(req.body);
 
     sendSuccess(res, 201, "User registered successfully");
   },

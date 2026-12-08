@@ -3,10 +3,10 @@ import { z } from 'zod';
 export const registerSchema = z.object({
     body: z.object({
         name: z.string({ error: 'name is required' }).min(2, 'name must be at least 2 characters long').max(255, 'name must be at most 255 characters long'),
-        username: z.string({ error: 'username is required' }).min(2, 'username must be at least 2 characters long').max(50, 'username must be at most 50 characters long').regex(/^[a-zA-Z0-9]+$/, 'username must contain only alphabets, numbers, or a combination of both'),
+        username: z.string({ error: 'username is required' }).min(2, 'username must be at least 2 characters long').max(50, 'username must be at most 50 characters long').regex(/^\s*[a-zA-Z0-9_-]+\s*$/, 'username can only contain letters, numbers, - and _ (no spaces)'),
         email: z.string({ error: 'email is required' }).email('Please provide a valid email address').max(255, 'email must be at most 255 characters long'),
         phone: z.string({ error: 'phone is required' }).min(10, 'phone number must be at least 10 digits long').max(15, 'phone number must be at most 15 digits long'),
-        region_id: z.string({ error: 'region is required' }).min(1, 'region is required'),
+        region_id: z.string({ error: 'region is required' }).regex(/^\d+$/, 'Please select a valid region'),
         country: z.string({ error: 'country is required' }).min(1, 'country is required'),
         // Required only when the admin has created states for the country - checked in createUser.
         state_id: z.string().regex(/^\d+$/, 'invalid state').nullish(),
