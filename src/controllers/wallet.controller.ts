@@ -6,6 +6,7 @@ import { sendSuccess } from "../utils/responseWrapper";
 import { AppError } from "../utils/AppError";
 import WalletService from "../services/wallet.service";
 import { getSafeUserWallets } from "../utils/prismaUtils";
+import { fromPhpWallClock } from "../utils/phpClock.js";
 
 export const getWalletTransfers = asyncHandler(async (req: Request, res: Response, next: NextFunction) => {
     const user = req.user;
@@ -220,7 +221,8 @@ export const getCommissionWalletHistory = asyncHandler(async (req: Request, res:
             amount: Number(row.amount ?? 0),
             reference: row.reference ?? null,
             status: row.status ?? 'success',
-            createdAt: row.created_at,
+            // raw SQL skips the Prisma client's clock conversion
+            createdAt: row.created_at ? fromPhpWallClock(new Date(row.created_at)) : null,
         })),
         meta: {
             totalItems,

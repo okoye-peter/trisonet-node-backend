@@ -2,32 +2,23 @@ import { prisma, Prisma } from "../config/prisma.js";
 import { ROLES } from "../config/constants.js";
 import { AppError } from "../utils/AppError.js";
 
-// The PHP app (timezone Africa/Lagos, UTC+1 with no DST) owns the weekly state migration
-// and writes naive Lagos-local timestamps (activated_at, state_weekly_results.week_start).
+// The PHP app (timezone Africa/Lagos, UTC+1 with no DST) owns the weekly state migration.
 // Mirror of App\Services\StateMigrationService::weekContaining - keep both in sync.
 const LAGOS_OFFSET_MS = 60 * 60 * 1000;
 const WEEK_MS = 7 * 24 * 60 * 60 * 1000;
 const WEDNESDAY = 3;
 
 /**
- * The migration week containing `at`: Wednesday 00:00 to the next Wednesday 00:00, Lagos time.
- *
- * `queryStart`/`queryEnd` carry the Lagos wall-clock time in a UTC Date, because Prisma
- * sends Dates to MySQL as UTC strings and the PHP-written columns hold naive Lagos time.
- * `startsAt`/`endsAt` are the real instants, for display.
+ * The migration week containing `at`: Wednesday 00:00 to the next Wednesday 00:00, Lagos time,
+ * as real instants. Query with these directly - the Prisma client converts them to PHP's clock.
  */
 export const migrationWeek = (at: Date = new Date()) => {
     const lagosNow = new Date(at.getTime() + LAGOS_OFFSET_MS);
     const daysSinceWednesday = (lagosNow.getUTCDay() - WEDNESDAY + 7) % 7;
-    const queryStart = new Date(Date.UTC(lagosNow.getUTCFullYear(), lagosNow.getUTCMonth(), lagosNow.getUTCDate() - daysSinceWednesday));
-    const queryEnd = new Date(queryStart.getTime() + WEEK_MS);
+    const lagosMidnight = Date.UTC(lagosNow.getUTCFullYear(), lagosNow.getUTCMonth(), lagosNow.getUTCDate() - daysSinceWednesday);
+    const startsAt = new Date(lagosMidnight - LAGOS_OFFSET_MS);
 
-    return {
-        queryStart,
-        queryEnd,
-        startsAt: new Date(queryStart.getTime() - LAGOS_OFFSET_MS),
-        endsAt: new Date(queryEnd.getTime() - LAGOS_OFFSET_MS),
-    };
+    return { startsAt, endsAt: new Date(startsAt.getTime() + WEEK_MS) };
 };
 
 type UserCountryRef = { id: bigint; stateId: bigint | null; stateChangedAt?: Date | null; country: string | null; countryId: bigint | null };
@@ -148,7 +139,7 @@ export default class StateMigrationService {
                     isInfant: false,
                     status: true,
                     deletedAt: null,
-                    activatedAt: { gte: week.queryStart, lt: week.queryEnd },
+                    activatedAt: { gte: week.startsAt, lt: week.endsAt },
                 },
             }),
             // one target shared by every state - each state works toward it on its own

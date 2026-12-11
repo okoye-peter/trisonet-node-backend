@@ -9,7 +9,6 @@ import { TermiiService } from "../services/termii.service";
 import { PHP_HOSTED_ROLES } from "../config/constants";
 import { redis } from "../utils/cache";
 import { logger } from "../utils/logger";
-import { toPhpWallClock } from "../utils/phpClock";
 import bcrypt from "bcryptjs";
 import crypto from "crypto";
 
@@ -89,7 +88,7 @@ export const sendCustomerPasswordResetOtp = asyncHandler(async (req: Request, re
 
     await prisma.user.update({
         where: { id: user.id },
-        data: { passwordResetOtp: hashOtp(otp), passwordResetOtpSentAt: toPhpWallClock() },
+        data: { passwordResetOtp: hashOtp(otp), passwordResetOtpSentAt: new Date() },
     });
     await redis.del(attemptsKey(user.id));
 
@@ -117,7 +116,7 @@ export const resetCustomerPassword = asyncHandler(async (req: Request, res: Resp
         data: { passwordResetOtp: null, passwordResetOtpSentAt: null },
     });
 
-    const ageMs = toPhpWallClock().getTime() - user.passwordResetOtpSentAt.getTime();
+    const ageMs = new Date().getTime() - user.passwordResetOtpSentAt.getTime();
     if (ageMs > OTP_TTL_MINUTES * 60 * 1000) {
         await clearOtp();
         return next(new AppError("This code has expired. Please request a new one.", 400));

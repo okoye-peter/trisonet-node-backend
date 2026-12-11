@@ -2,7 +2,6 @@ import { prisma, Prisma } from "../config/prisma.js";
 import { ROLES, ACCOUNT_STATES, PAGA, WITHDRAWAL_STATUSES } from "../config/constants.js";
 import { AppError } from "../utils/AppError.js";
 import { pagaLogger } from "../utils/logger.js";
-import { toPhpWallClock, fromPhpWallClock } from "../utils/phpClock.js";
 import { getSetting } from "./setting.service.js";
 import { PagaService } from "./paga.service.js";
 import { WithdrawalService } from "./withdrawal.service.js";
@@ -115,12 +114,12 @@ function employmentColumns(status: EmploymentStatus, rawDetails: Record<string, 
 }
 
 /**
- * When the account was activated, as a real instant. activated_at is PHP wall-clock time. Accounts activated
+ * When the account was activated (a real instant - the Prisma client converts PHP's clock). Accounts activated
  * before that column was filled in have none, so their sign-up date stands in (they were activated after it).
  */
 function activationDate(user: any): Date | null {
-    const wall = user?.activatedAt ?? user?.createdAt;
-    return wall ? fromPhpWallClock(new Date(wall)) : null;
+    const at = user?.activatedAt ?? user?.createdAt;
+    return at ? new Date(at) : null;
 }
 
 /** The day this account has been activated for MIN_TENURE_MONTHS, or null if it has no dates at all. */
@@ -290,11 +289,11 @@ function serializeLock(l: LockRow | null) {
         qualifies: l.requiredSavings === null ? toNumber(l.lockAmount) > 0 : toNumber(l.lockAmount) + 0.005 >= toNumber(l.requiredSavings),
         repaymentDurationDays: l.repaymentDurationDays,
         lateFeePercent: toNumber(l.lateFeePercent),
-        // stored as Lagos wall-clock time; sent as real instants so the browser can count down
-        lockedAt: l.lockedAt ? fromPhpWallClock(l.lockedAt) : null,
-        maturesAt: l.maturesAt ? fromPhpWallClock(l.maturesAt) : null,
-        withdrawnAt: l.withdrawnAt ? fromPhpWallClock(l.withdrawnAt) : null,
-        closedAt: l.closedAt ? fromPhpWallClock(l.closedAt) : null,
+        // real instants (the Prisma client converts from Lagos wall-clock), so the browser can count down
+        lockedAt: l.lockedAt ? l.lockedAt : null,
+        maturesAt: l.maturesAt ? l.maturesAt : null,
+        withdrawnAt: l.withdrawnAt ? l.withdrawnAt : null,
+        closedAt: l.closedAt ? l.closedAt : null,
         createdAt: l.createdAt,
     };
 }
@@ -318,10 +317,10 @@ function serializeLoan(l: LoanRow | null, guarantors: GuarantorView[] = []) {
         guarantors,
         acceptedGuarantors: guarantors.filter((g) => g.status === "accepted").length,
         requestedAt: l.createdAt,
-        disbursedAt: l.disbursedAt ? fromPhpWallClock(l.disbursedAt) : null,
-        dueAt: l.dueAt ? fromPhpWallClock(l.dueAt) : null,
-        repaidAt: l.repaidAt ? fromPhpWallClock(l.repaidAt) : null,
-        lateFeeAppliedAt: l.lateFeeAppliedAt ? fromPhpWallClock(l.lateFeeAppliedAt) : null,
+        disbursedAt: l.disbursedAt ? l.disbursedAt : null,
+        dueAt: l.dueAt ? l.dueAt : null,
+        repaidAt: l.repaidAt ? l.repaidAt : null,
+        lateFeeAppliedAt: l.lateFeeAppliedAt ? l.lateFeeAppliedAt : null,
     };
 }
 
@@ -349,7 +348,7 @@ async function applyRepayment(
     const excess = round2(amount - applied);
     const newRepaid = round2(toNumber(loan.amountRepaid) + applied);
     const fullyRepaid = newRepaid + 0.005 >= totalDue;
-    const now = toPhpWallClock();
+    const now = new Date();
 
     await tx.coopLoan.update({
         where: { id: loan.id },
@@ -455,7 +454,7 @@ async function payReferralIncentive(tx: Prisma.TransactionClient, membershipId: 
     if (credit <= 0) return;
 
     await tx.wallet.update({ where: { id: wallet.id }, data: { amount: { increment: credit } } });
-    await tx.coopMembership.update({ where: { id: membershipId }, data: { referralIncentiveAmount: naira, referralIncentivePaidAt: toPhpWallClock() } });
+    await tx.coopMembership.update({ where: { id: membershipId }, data: { referralIncentiveAmount: naira, referralIncentivePaidAt: new Date() } });
     await CommissionLogService.success({ ...base, amount: credit, reason: `${percent}% of a ₦${fee.toLocaleString("en-NG")} cooperative membership fee`, metadata: { membershipId: membershipId.toString(), nairaAmount: naira } });
     const applicant = await tx.user.findUnique({ where: { id: applicantId }, select: { name: true } });
     await notify(tx, referrerId, "Cooperative referral reward",
@@ -481,7 +480,7 @@ function serializeDeposit(d: CoopPaymentRow) {
         channel: d.channel,
         status: d.status === "paid" ? "paid" : "pending",
         reference: d.reference,
-        paidAt: d.paidAt ? fromPhpWallClock(d.paidAt) : null,
+        paidAt: d.paidAt ? d.paidAt : null,
         createdAt: d.createdAt,
     };
 }
@@ -914,7 +913,7 @@ export class CoopService {
 
             const { count } = await tx.coopLoanGuarantor.updateMany({
                 where: { id: row.id, status: "pending" },
-                data: { status: accept ? "accepted" : "declined", declineReason: accept ? null : reason?.trim() || null, respondedAt: toPhpWallClock() },
+                data: { status: accept ? "accepted" : "declined", declineReason: accept ? null : reason?.trim() || null, respondedAt: new Date() },
             });
             if (!count) throw new AppError("You have already answered this request.", 409);
 
@@ -1008,11 +1007,11 @@ export class CoopService {
             // An unpaid first deposit from before plans could be joined without one: drop it. settle() still handles it if paid.
             await prisma.coopSavingsLock.updateMany({
                 where: { id: current.id, status: "pending_deposit" },
-                data: { status: "abandoned", openUserId: null, closedAt: toPhpWallClock() },
+                data: { status: "abandoned", openUserId: null, closedAt: new Date() },
             });
         }
 
-        const now = toPhpWallClock();
+        const now = new Date();
         const maturesAt = addDays(now, plan.lockDurationDays);
         let lock: LockRow;
         try {
@@ -1047,7 +1046,7 @@ export class CoopService {
 
         await prisma.$transaction(async (tx) => {
             await notify(tx, userId, "Cooperative plan joined",
-                `You've joined the ${plan.name} plan. Save ${nairaText(requiredSavings)} in total, in as many payments as you like, by ${fromPhpWallClock(maturesAt).toLocaleDateString("en-NG", { dateStyle: "medium", timeZone: "Africa/Lagos" })}. ` +
+                `You've joined the ${plan.name} plan. Save ${nairaText(requiredSavings)} in total, in as many payments as you like, by ${maturesAt.toLocaleDateString("en-NG", { dateStyle: "medium", timeZone: "Africa/Lagos" })}. ` +
                 `If you save the full amount, you could be eligible for a loan of up to ${nairaText(toNumber(plan.loanAmount))}. Otherwise you can withdraw your savings to your bank.`);
         });
         return { lock: serializeLock(lock) };
@@ -1061,7 +1060,7 @@ export class CoopService {
         assertEligible(user);
         const lock = await prisma.coopSavingsLock.findUnique({ where: { openUserId: BigInt(user.id) } });
         if (!lock || lock.status === "pending_deposit") throw new AppError("Join a plan first.", 400);
-        if (lock.status !== "locked" || !lock.maturesAt || lock.maturesAt <= toPhpWallClock()) {
+        if (lock.status !== "locked" || !lock.maturesAt || lock.maturesAt <= new Date()) {
             throw new AppError("This plan's saving period has ended, so you can't add money to it any more.", 400);
         }
         if (lock.requiredSavings !== null) {
@@ -1093,7 +1092,7 @@ export class CoopService {
                 throw new AppError("Your saving period has ended. Use Close plan to finish it.", 400);
             }
             if (lock?.status !== "pending_deposit") throw new AppError("You have no plan you can leave.", 400);
-            await tx.coopSavingsLock.update({ where: { id: lock.id }, data: { status: "abandoned", openUserId: null, closedAt: toPhpWallClock() } });
+            await tx.coopSavingsLock.update({ where: { id: lock.id }, data: { status: "abandoned", openUserId: null, closedAt: new Date() } });
             return { left: true };
         });
     }
@@ -1115,7 +1114,7 @@ export class CoopService {
         if (current.status !== "matured") throw new AppError("Your savings can't be withdrawn right now.", 400);
 
         if (toNumber(current.lockAmount) <= 0) {
-            const now = toPhpWallClock();
+            const now = new Date();
             const { count } = await prisma.coopSavingsLock.updateMany({
                 where: { id: current.id, status: "matured", lockAmount: 0 },
                 data: { status: "withdrawn", openUserId: null, withdrawnAt: now, closedAt: now },
@@ -1146,7 +1145,7 @@ export class CoopService {
             if (toSend <= 0) throw new AppError("Your savings are too small to cover the bank transfer charge.", 400);
 
             // open_user_id stays set until Paga answers, so they can't join another plan before we know.
-            await tx.coopSavingsLock.update({ where: { id: lock.id }, data: { status: "withdrawn", withdrawnAt: toPhpWallClock() } });
+            await tx.coopSavingsLock.update({ where: { id: lock.id }, data: { status: "withdrawn", withdrawnAt: new Date() } });
             const logRow = await tx.withDrawal.create({
                 data: {
                     userId,
@@ -1180,7 +1179,7 @@ export class CoopService {
 
         const accepted = payout.success && String(payout.message ?? "").toLowerCase() !== "pending";
         await prisma.$transaction(async (tx) => {
-            await tx.coopSavingsLock.update({ where: { id: lock.id }, data: { openUserId: null, closedAt: toPhpWallClock() } });
+            await tx.coopSavingsLock.update({ where: { id: lock.id }, data: { openUserId: null, closedAt: new Date() } });
             await tx.withDrawal.update({
                 where: { id: logRow.id },
                 data: { isPaid: accepted ? WITHDRAWAL_STATUSES.SUCCESS : WITHDRAWAL_STATUSES.PENDING, pagaTransactionId: payout.transaction_id ?? null },
@@ -1396,7 +1395,7 @@ export class CoopService {
      */
     static async applyLateFees(limit = 200) {
         const due = await prisma.coopLoan.findMany({
-            where: { status: "active", dueAt: { lte: toPhpWallClock() }, lateFeeAppliedAt: null },
+            where: { status: "active", dueAt: { lte: new Date() }, lateFeeAppliedAt: null },
             take: limit,
         });
         for (const row of due) {
@@ -1408,7 +1407,7 @@ export class CoopService {
                 const fee = round2((outstanding * toNumber(loan.lateFeePercent)) / 100);
                 await tx.coopLoan.update({
                     where: { id: loan.id },
-                    data: { status: "overdue", lateFeeAmount: fee, lateFeeAppliedAt: toPhpWallClock() },
+                    data: { status: "overdue", lateFeeAmount: fee, lateFeeAppliedAt: new Date() },
                 });
                 await notify(tx, loan.userId, "Cooperative loan overdue",
                     `Your cooperative loan is past its due date. ` +
@@ -1463,7 +1462,7 @@ export class CoopService {
     /** Cron: savings plans whose period has ended become matured; the member can then withdraw or request the loan. */
     static async matureDueLocks(limit = 200) {
         const due = await prisma.coopSavingsLock.findMany({
-            where: { status: "locked", maturesAt: { lte: toPhpWallClock() } },
+            where: { status: "locked", maturesAt: { lte: new Date() } },
             take: limit,
         });
         for (const lock of due) {
@@ -1646,7 +1645,7 @@ export class CoopService {
 
             const expected = toNumber(payment.amount);
             const payload = { ...((payment.payload as object) ?? {}), settlement: { source, amountPaid, ...extra } } as Prisma.InputJsonValue;
-            const now = toPhpWallClock();
+            const now = new Date();
 
             const finish = async (status: "paid" | "mismatch", note?: string) => {
                 // Conditional on still being open, so a webhook and a poll racing each other can't both settle it.
@@ -1720,7 +1719,7 @@ export class CoopService {
                     await notify(tx, payment.userId, "Cooperative savings received",
                         `Your ₦${expected.toLocaleString("en-NG")} for the ${lock.planName} plan has been saved for ${lock.lockDurationDays} days. You can add more any time before then. ` +
                         `When the period ends you can request a loan of ${toNumber(lock.loanMultiplier)} times your savings, now ₦${round2(expected * toNumber(lock.loanMultiplier)).toLocaleString("en-NG")}.`);
-                    pagaLogger.info(`[coop] ${reference}: lock ${lock.id} locked until ${maturesAt.toISOString()} wall (${source})`);
+                    pagaLogger.info(`[coop] ${reference}: lock ${lock.id} locked until ${maturesAt.toISOString()} (${source})`);
                     return { status: "ok" };
                 }
                 case "lock_topup": {

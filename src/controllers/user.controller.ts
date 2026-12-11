@@ -15,6 +15,7 @@ import StateMigrationService from '../services/state_migration.service';
 import { PatronAdminLinkService } from '../services/patron_admin_link.service';
 import { canUseCoop } from "../utils/coopAccess";
 import { hasPaidPatronActivation, getGroupPatronStatus, type GroupPatronStatus } from '../services/patron_activation';
+import { toPhpWallClock } from "../utils/phpClock.js";
 
 export const getUserReferrals = asyncHandler(async (req: any, res: Response, next: NextFunction) => {
     const { page, limit, search } = req.query;
@@ -744,7 +745,7 @@ export const getUserAwards = asyncHandler(async (req: any, res: Response, next: 
         WHERE u.region_id = ${regionId}
         AND (
             COALESCE(urc.ref_count, 0) > ${userReferralCount}
-            OR (COALESCE(urc.ref_count, 0) = ${userReferralCount} AND u.created_at < ${user.createdAt})
+            OR (COALESCE(urc.ref_count, 0) = ${userReferralCount} AND u.created_at < ${user.createdAt ? toPhpWallClock(new Date(user.createdAt)) : null})
         )
     `;
 

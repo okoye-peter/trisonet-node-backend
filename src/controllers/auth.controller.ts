@@ -20,7 +20,6 @@ import { prisma } from "../config/prisma";
 import { ROLES, PHP_HOSTED_ROLES } from "../config/constants";
 import { getSafeUserWallets } from "../utils/prismaUtils";
 import WalletService from "../services/wallet.service";
-import { toPhpWallClock } from "../utils/phpClock";
 import { PatronAdminLinkService } from "../services/patron_admin_link.service";
 import { hasPaidPatronActivation, getGroupPatronStatus, type GroupPatronStatus } from "../services/patron_activation";
 
@@ -354,9 +353,9 @@ export const handleAuthHandoff = asyncHandler(
       where: {
         token: hashedToken,
         used: false,
-        // expires_at is written by PHP on its own clock (Africa/Lagos), so compare on that clock
+        // expires_at is on PHP's clock; the Prisma client converts (config/prismaTimezone.ts)
         expiresAt: {
-          gt: toPhpWallClock(),
+          gt: new Date(),
         },
       },
     });

@@ -1,7 +1,10 @@
 /**
- * Tables shared with the PHP app store naive timestamps in PHP's timezone (config/app.php:
- * Africa/Lagos), while Prisma reads/writes DateTime as UTC. Use these helpers for columns that
- * both apps compare against "now" (e.g. auth_handoff_tokens.expires_at), so both sides agree.
+ * The database is shared with the PHP app, which stores naive timestamps in its own timezone
+ * (config/app.php: Africa/Lagos), while Prisma on its own reads/writes DateTime as UTC.
+ *
+ * The Prisma client in config/prisma.ts converts every DateTime with these helpers (see
+ * config/prismaTimezone.ts), so app code always works with real instants (`new Date()`).
+ * Call them directly only for raw SQL ($queryRaw), which that conversion does not see.
  */
 const PHP_TIMEZONE = process.env.PHP_APP_TIMEZONE || "Africa/Lagos";
 
@@ -16,17 +19,31 @@ const formatter = new Intl.DateTimeFormat("en-US", {
     second: "2-digit",
 });
 
-/** The given instant expressed as PHP's wall-clock time, in the form Prisma will store verbatim. */
-export const toPhpWallClock = (date: Date = new Date()): Date => {
-    const p = Object.fromEntries(formatter.formatToParts(date).map((x) => [x.type, x.value]));
-    return new Date(Date.UTC(+p.year!, +p.month! - 1, +p.day!, +p.hour!, +p.minute!, +p.second!));
+const HOUR_MS = 60 * 60 * 1000;
+const offsetCache = new Map<number, number>();
+
+/** PHP's UTC offset (ms) at the given instant; cached per hour, as offsets only change on the hour. */
+const offsetAt = (ms: number): number => {
+    const hour = Math.floor(ms / HOUR_MS);
+    let offset = offsetCache.get(hour);
+    if (offset === undefined) {
+        const at = new Date(hour * HOUR_MS);
+        const p = Object.fromEntries(formatter.formatToParts(at).map((x) => [x.type, x.value]));
+        offset = Date.UTC(+p.year!, +p.month! - 1, +p.day!, +p.hour!, +p.minute!, +p.second!) - at.getTime();
+        if (offsetCache.size > 10_000) offsetCache.clear();
+        offsetCache.set(hour, offset);
+    }
+    return offset;
 };
 
+/** The given instant expressed as PHP's wall-clock time, in the form Prisma will store verbatim. */
+export const toPhpWallClock = (date: Date = new Date()): Date => new Date(date.getTime() + offsetAt(date.getTime()));
+
 /**
- * The inverse of toPhpWallClock: a timestamp read from a PHP-owned column (wall-clock time that Prisma
- * presents as UTC) turned back into the real instant, e.g. for countdowns shown in the browser.
+ * The inverse of toPhpWallClock: a timestamp read from a PHP-clock column (wall-clock time that Prisma
+ * presents as UTC) turned back into the real instant.
  */
 export const fromPhpWallClock = (wall: Date): Date => {
-    const offsetMs = toPhpWallClock(wall).getTime() - wall.getTime();
-    return new Date(wall.getTime() - offsetMs);
+    const guess = wall.getTime() - offsetAt(wall.getTime());
+    return new Date(wall.getTime() - offsetAt(guess));
 };

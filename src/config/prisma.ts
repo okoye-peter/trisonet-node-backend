@@ -1,5 +1,6 @@
 import { PrismaClient, Prisma, WalletType, User, LoanStatus, GuardianSlotType } from '@prisma/client';
 import { auditStorage } from '../middlewares/auditContext';
+import { phpTimezoneExtension } from './prismaTimezone.js';
 
 const globalForPrisma = globalThis as unknown as { prisma: PrismaClient };
 
@@ -12,6 +13,12 @@ const basePrisma = globalForPrisma.prisma ?? new PrismaClient({
 });
 
 if (process.env.NODE_ENV !== 'production') globalForPrisma.prisma = basePrisma;
+
+/**
+ * Every DateTime goes through PHP's clock (Africa/Lagos) - see prismaTimezone.ts. Innermost, so the
+ * extensions below and all app code see real instants. Use this (never basePrisma) for queries.
+ */
+const tzPrisma = basePrisma.$extends(phpTimezoneExtension);
 
 /**
  * Filter sensitive fields from audit logs and handle BigInt serialization
@@ -41,7 +48,7 @@ const filterSensitiveData = (data: any) => {
 /**
  * Prisma Extension for normalizing User email/username to lowercase on writes
  */
-const normalizedPrisma = basePrisma.$extends({
+const normalizedPrisma = tzPrisma.$extends({
     query: {
         user: {
             async create({ args, query }) {
@@ -87,7 +94,7 @@ const extendedPrisma = normalizedPrisma.$extends({
                 // Handle Update/Delete: Need old data for comparison
                 if (operation === 'update' || operation === 'delete') {
                     // Fetch current state before change
-                    const oldData = await (basePrisma as any)[model].findUnique({
+                    const oldData = await (tzPrisma as any)[model].findUnique({
                         where: args.where
                     });
 
@@ -98,7 +105,7 @@ const extendedPrisma = normalizedPrisma.$extends({
                         const newData = operation === 'delete' ? null : result;
 
                         // Non-blocking log creation
-                        (basePrisma as any).auditLog.create({
+                        (tzPrisma as any).auditLog.create({
                             data: {
                                 model,
                                 modelId: (oldData as any)?.id?.toString() || '0',
@@ -120,7 +127,7 @@ const extendedPrisma = normalizedPrisma.$extends({
                 if (operation === 'create') {
                     const result = await query(args);
                     
-                    (basePrisma as any).auditLog.create({
+                    (tzPrisma as any).auditLog.create({
                         data: {
                             model,
                             modelId: (result as any)?.id?.toString() || '0',

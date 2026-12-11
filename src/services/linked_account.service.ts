@@ -7,7 +7,6 @@ import { ROLES, PHP_HOSTED_ROLES } from "../config/constants";
 import { addSmsJob } from "../queue/sms.queue";
 import { addOtpEmailJob } from "../queue/mail.queue";
 import { logger } from "../utils/logger";
-import { toPhpWallClock } from "../utils/phpClock";
 
 /**
  * Account switching. Accounts owned by the same person share a `linked_accounts.group_key`;
@@ -309,9 +308,9 @@ export const switchToAccount = async (requesterId: bigint, targetId: bigint) => 
 
     if (SWITCH_VIA_PHP_ROLES.includes(Number(target.role))) {
         // Same token format as PHP's AuthHandoffService: random 64-hex token, stored sha256-hashed, 2 min TTL.
-        // Timestamps are written on PHP's clock because PHP compares expires_at with its own now().
+        // PHP compares expires_at with its own now(); the Prisma client writes it on PHP's clock (config/prismaTimezone.ts).
         const token = crypto.randomBytes(32).toString("hex");
-        const now = toPhpWallClock();
+        const now = new Date();
         await prisma.$transaction([
             prisma.authHandoffToken.deleteMany({ where: { userId: target.id } }),
             prisma.authHandoffToken.create({
