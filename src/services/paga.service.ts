@@ -483,14 +483,6 @@ export class PagaService {
         const hash = this.generateHash([paymentReference]);
         const url = this.checkoutUrl + 'checkout/transaction/verify';
 
-         console.log('data', {
-                auth: {
-                    username: this.publicKey,
-                    password: this.secretKey
-                },
-                url,
-                data: { paymentReference, amount, currency }
-            })
 
         try {
             const response = await axios.post(url, { paymentReference, amount, currency }, {
@@ -507,14 +499,6 @@ export class PagaService {
                 httpsAgent: new https.Agent({ keepAlive: false }),
             });
 
-            console.log('data', {
-                auth: {
-                    username: this.publicKey,
-                    password: this.secretKey
-                },
-                url,
-                data: { paymentReference, amount, currency }
-            })
             const data = response.data;
             const statusCode = data.status_code ?? data.statusCode ?? data.responseCode ?? null;
             const transactionStatus = data.status_message ?? data.transactionStatus ?? data.status ?? 'UNKNOWN';
