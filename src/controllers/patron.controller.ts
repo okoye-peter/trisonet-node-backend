@@ -1,5 +1,5 @@
 import { Request, Response, NextFunction } from 'express';
-import { WalletType, prisma } from '../config/prisma';
+import { WalletType, prisma, Prisma } from '../config/prisma';
 import { asyncHandler } from '../middlewares/asyncHandler';
 import { AppError } from '../utils/AppError';
 import { sendSuccess, sendPaginated } from '../utils/responseWrapper';
@@ -38,11 +38,17 @@ export const getDashboard = asyncHandler(async (req: Request, res: Response, nex
     // The organization's first credit and how much of it has been credited out: the admin may only use
     // (half of) first-funding money, so the leader sees how much of it is still to be shared out.
     let firstFunding: { amount: number; distributed: number } | null = null;
+    // Client rule 2026-12-11: in an organization only the leader sees organization-level data (balance,
+    // transactions, other sub-patrons, group totals). Sub-patrons only see what relates to them.
+    // Individual patrons' groups are their own, so they count as the leader.
+    const isSubPatron = !!user.isGroupPatron && !user.isOrganizationLeader;
 
     if (user.patronGroupId) {
-        const shares = await PatronAdminLinkService.organizationFirstFundingShares([BigInt(user.patronGroupId)]);
-        const g = shares.byGroup.get(String(user.patronGroupId));
-        firstFunding = g ? { amount: g.firstFunding, distributed: g.distributed } : null;
+        if (!isSubPatron) {
+            const shares = await PatronAdminLinkService.organizationFirstFundingShares([BigInt(user.patronGroupId)]);
+            const g = shares.byGroup.get(String(user.patronGroupId));
+            firstFunding = g ? { amount: g.firstFunding, distributed: g.distributed } : null;
+        }
 
         patronGroup = await prisma.patronGroup.findUnique({
             where: { id: user.patronGroupId },
@@ -91,10 +97,13 @@ export const getDashboard = asyncHandler(async (req: Request, res: Response, nex
                 isFunded = !!qualifyingTransaction;
             }
 
-            // Get transactions
+            // Leader: every organization transaction. Sub-patron: only the leader's credits into their own patron wallet.
+            const txWhere: Prisma.PatronGroupTransactionWhereInput = isSubPatron
+                ? { patronGroupId: patronGroup.id, status: 'success', wallet: { userId: user.id } }
+                : { patronGroupId: patronGroup.id, status: 'success' };
             [transactions, totalTransactions] = await Promise.all([
                 prisma.patronGroupTransaction.findMany({
-                    where: { patronGroupId: patronGroup.id, status: 'success' },
+                    where: txWhere,
                     include: {
                         user: { select: { id: true, name: true } },
                         wallet: { select: { id: true, user: { select: { id: true, name: true } } } }
@@ -104,7 +113,7 @@ export const getDashboard = asyncHandler(async (req: Request, res: Response, nex
                     take: limit,
                 }),
                 // Same filter as the list, or pending/failed attempts inflate the page count.
-                prisma.patronGroupTransaction.count({ where: { patronGroupId: patronGroup.id, status: 'success' } })
+                prisma.patronGroupTransaction.count({ where: txWhere })
             ]);
         }
     }
@@ -132,8 +141,8 @@ export const getDashboard = asyncHandler(async (req: Request, res: Response, nex
         prisma.user.count({ where: { patronId: user.id, role: ROLES.PATRON, deletedAt: null } })
     ]);
 
-    // Get co-patrons (users in the same group with no patronId, excluding current user)
-    const coPatrons = await prisma.user.findMany({
+    // Get co-patrons (users in the same group with no patronId, excluding current user) - leader only
+    const coPatrons = isSubPatron ? [] : await prisma.user.findMany({
         where: { 
             patronGroupId: user.patronGroupId, 
             role: ROLES.PATRON, 
@@ -150,15 +159,16 @@ export const getDashboard = asyncHandler(async (req: Request, res: Response, nex
         orderBy: { name: 'asc' }
     });
 
-    // Get total patrons in the group (including logged in user)
+    // Get total patrons in the group (including logged in user). Sub-patrons: themselves and their own facilitators.
+    const ownPatronScope = { OR: [{ id: user.id }, { patronId: user.id }], role: ROLES.PATRON, deletedAt: null };
     const totalPatrons = await prisma.user.count({
-        where: { patronGroupId: user.patronGroupId, role: ROLES.PATRON }
+        where: isSubPatron ? ownPatronScope : { patronGroupId: user.patronGroupId, role: ROLES.PATRON }
     });
 
-    // Get total beneficiaries for all patrons in the group
+    // Get total beneficiaries for all patrons in the group (sub-patrons: only their own and their facilitators')
     // First get all patron IDs in the group
     const allPatronInGroup = await prisma.user.findMany({
-        where: { patronGroupId: user.patronGroupId, role: ROLES.PATRON },
+        where: isSubPatron ? ownPatronScope : { patronGroupId: user.patronGroupId, role: ROLES.PATRON },
         select: { id: true }
     });
     const allPatronIds = allPatronInGroup.map(p => p.id);
@@ -167,14 +177,23 @@ export const getDashboard = asyncHandler(async (req: Request, res: Response, nex
     });
 
     return sendSuccess(res, 200, 'Dashboard data retrieved successfully', {
-        patronGroup: patronGroup ? {
+        patronGroup: patronGroup ? (isSubPatron ? {
+            // sub-patrons: just which organization they belong to - no balance, owner or plan details
+            id: patronGroup.id,
+            name: patronGroup.name,
+            type: patronGroup.type,
+            planName: (patronGroup as any).plan?.name || 'Organization',
+            isFunded,
+            isLeader: false,
+        } : {
             ...patronGroup,
             planName: (patronGroup as any).plan?.name || 'Organization',
             balance,
             isFunded,
             minRequirement,
             firstFunding,
-        } : null,
+            isLeader: true,
+        }) : null,
         members,
         coPatrons,
         transactions,
@@ -183,7 +202,7 @@ export const getDashboard = asyncHandler(async (req: Request, res: Response, nex
             totalPatrons,
             maxPatrons: MAX_PATRONS_PER_GROUP,
             totalBeneficiaries,
-            walletBalance: balance,
+            walletBalance: isSubPatron ? null : balance,
             members: {
                 total: totalMembers,
                 page,
@@ -270,7 +289,8 @@ export const getGroupMembers = asyncHandler(async (req: Request, res: Response, 
     const limit = 10;
     const skip = (page - 1) * limit;
 
-    if (!user.patronGroupId) {
+    // Only the organization leader sees the organization's patrons (client rule 2026-12-11)
+    if (!user.patronGroupId || (user.isGroupPatron && !user.isOrganizationLeader)) {
         return sendSuccess(res, 200, 'Members retrieved successfully', {
             members: [],
             meta: { total: 0, page, totalPages: 0 }
