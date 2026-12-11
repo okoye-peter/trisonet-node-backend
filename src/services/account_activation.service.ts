@@ -2,6 +2,7 @@ import { prisma, WalletType } from "../config/prisma.js";
 import { ROLES } from "../config/constants.js";
 import { addFundReferralsJob } from "../queue/referral.queue";
 import { logger } from "../utils/logger";
+import { toPhpWallClock } from "../utils/phpClock.js";
 import { CommissionLogService } from "./commission_log.service.js";
 
 export class AccountActivationService {
@@ -506,7 +507,8 @@ export class AccountActivationService {
                 data: {
                     status: true,
                     canEarn: true,
-                    activatedAt: new Date()
+                    // activated_at is shared with PHP, which stores naive Lagos time (Prisma would write UTC, an hour early)
+                    activatedAt: toPhpWallClock()
                 }
             });
 
