@@ -21,7 +21,25 @@ export const migrationWeek = (at: Date = new Date()) => {
     return { startsAt, endsAt: new Date(startsAt.getTime() + WEEK_MS) };
 };
 
-type UserCountryRef = { id: bigint; stateId: bigint | null; stateChangedAt?: Date | null; country: string | null; countryId: bigint | null };
+type UserCountryRef = {
+    id: bigint;
+    stateId: bigint | null;
+    stateChangedAt?: Date | null;
+    country: string | null;
+    countryId: bigint | null;
+    level?: number | null;
+    hasVerifiedLevel2?: boolean | null;
+};
+
+/**
+ * Daily earning (client rule 2026-12-11): one activated referral in a week migrates a partner to level 2,
+ * but to earn daily they need DAILY_EARNING_REFERRAL_TARGET activated adults in total since
+ * DAILY_EARNING_REFERRALS_SINCE - the one that migrated them counts. Mirrors PHP
+ * StateMigrationService::whereHasDailyEarningReferrals (config constant.new_referral_system) - keep in sync.
+ */
+export const DAILY_EARNING_REFERRAL_TARGET = 10;
+// Lagos midnight, as PHP reads config('constant.new_referral_system.start_date')
+const DAILY_EARNING_REFERRALS_SINCE = new Date('2026-04-01T00:00:00+01:00');
 
 const stateSelect = { id: true, name: true, country: { select: { name: true } } } as const;
 const toStateDto = (state: { id: bigint; name: string; country: { name: string } | null }) => ({
@@ -113,11 +131,56 @@ export default class StateMigrationService {
     /**
      * This week's progress for the state the user belongs to.
      */
+    /**
+     * What a level-2 partner still needs for the daily earning (null for everyone else). Mirrors the
+     * filters of PHP distribute:daily-income-to-level2-users.
+     */
+    static async dailyEarningProgress(user: UserCountryRef) {
+        if (user.level !== 2) return null;
+
+        const lastWeekStart = new Date(migrationWeek().startsAt.getTime() - WEEK_MS);
+        const [referralCount, lastWeek] = await Promise.all([
+            prisma.user.count({
+                where: {
+                    referralId: user.id,
+                    status: true,
+                    isInfant: false,
+                    deletedAt: null,
+                    // COALESCE(activated_at, created_at) >= since: older activations have no activated_at
+                    OR: [
+                        { activatedAt: { gte: DAILY_EARNING_REFERRALS_SINCE } },
+                        { activatedAt: null, createdAt: { gte: DAILY_EARNING_REFERRALS_SINCE } },
+                    ],
+                },
+            }),
+            user.stateId
+                ? prisma.stateWeeklyResult.findFirst({ where: { stateId: user.stateId, weekStart: lastWeekStart }, select: { targetMet: true } })
+                : Promise.resolve(null),
+        ]);
+
+        const referralTarget = DAILY_EARNING_REFERRAL_TARGET;
+        const referralsLeft = Math.max(0, referralTarget - referralCount);
+        const stateTargetMet = !!lastWeek?.targetMet;
+        const verified = !!user.hasVerifiedLevel2;
+
+        return {
+            referralTarget,
+            referralCount,
+            referralsLeft,
+            hasReferralTarget: referralsLeft === 0,
+            hasState: !!user.stateId,
+            stateTargetMet,
+            verified,
+            eligible: referralsLeft === 0 && stateTargetMet && verified,
+        };
+    }
+
     static async getProgressForUser(user: UserCountryRef) {
         const week = migrationWeek();
         const base = {
             weekStartsAt: week.startsAt,
             weekEndsAt: week.endsAt,
+            dailyEarning: await this.dailyEarningProgress(user),
         };
 
         // Existing accounts without a state may pick one (once) if their country has states.
