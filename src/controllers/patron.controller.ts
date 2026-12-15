@@ -19,6 +19,22 @@ const pagaService = new PagaService();
  * Get Patron Dashboard Data
  * Returns organization details, members, and transactions
  */
+/**
+ * Who counts as this patron's beneficiaries: activated customers recorded under them (users.patron_id).
+ * A top-level patron also sees their patron facilitators' beneficiaries; a facilitator sees only their own.
+ * Shared by the Beneficiaries list and the dashboard total so the two always agree.
+ */
+const beneficiaryWhere = async (user: { id: bigint; patronId?: bigint | null }) => {
+    if (user.patronId) {
+        return { role: ROLES.CUSTOMER, status: true, patronId: user.id };
+    }
+    const facilitators = await prisma.user.findMany({
+        where: { patronId: user.id, role: ROLES.PATRON },
+        select: { id: true },
+    });
+    return { role: ROLES.CUSTOMER, status: true, patronId: { in: [...facilitators.map(f => f.id), user.id] } };
+};
+
 export const getDashboard = asyncHandler(async (req: Request, res: Response, next: NextFunction) => {
     const user = (req as any).user;
     let patronGroup = null;
@@ -168,6 +184,8 @@ export const getDashboard = asyncHandler(async (req: Request, res: Response, nex
     const totalBeneficiaries = await prisma.user.count({
         where: { patronId: { in: allPatronIds }, role: ROLES.CUSTOMER }
     });
+    // This patron's own beneficiaries, counted exactly like the Beneficiaries page (the dashboard tile).
+    const ownBeneficiaries = await prisma.user.count({ where: await beneficiaryWhere(user) });
 
     return sendSuccess(res, 200, 'Dashboard data retrieved successfully', {
         patronGroup: patronGroup ? {
@@ -194,7 +212,7 @@ export const getDashboard = asyncHandler(async (req: Request, res: Response, nex
                 totalPages: Math.ceil(totalMembers / limit)
             },
             beneficiaries: {
-                total: totalBeneficiaries
+                total: ownBeneficiaries
             },
             transactions: {
                 total: totalTransactions,
@@ -337,24 +355,7 @@ export const getBeneficiaries = asyncHandler(async (req: Request, res: Response,
     const limit = 10;
     const skip = (page - 1) * limit;
 
-    let beneficiaryFilter: any = {
-        role: ROLES.CUSTOMER,
-        status: true // Only activated customers
-    };
-
-    if (!user.patronId) {
-        // Top-level patron: see own beneficiaries + all members' beneficiaries
-        // Members are people where patronId is the current user.id and role is PATRON
-        const members = await prisma.user.findMany({
-            where: { patronId: user.id, role: ROLES.PATRON },
-            select: { id: true }
-        });
-        const memberIds = members.map(m => m.id);
-        beneficiaryFilter.patronId = { in: [...memberIds, user.id] };
-    } else {
-        // Member patron: see only own direct beneficiaries
-        beneficiaryFilter.patronId = user.id;
-    }
+    const beneficiaryFilter = await beneficiaryWhere(user);
 
     const [beneficiaries, total] = await Promise.all([
         prisma.user.findMany({
