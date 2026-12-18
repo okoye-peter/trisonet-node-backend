@@ -714,8 +714,10 @@ export class AuctionService {
     ) {
         const commissionSetting = await tx.setting.findFirst({ where: { key: COMMISSION_SETTING_KEY } });
         const commissionPercent = Number(commissionSetting?.value || 0.5);
-        const platformFee = winningBid.amount * (commissionPercent / 100);
-        const netAmount = winningBid.amount - platformFee;
+        // Round to kobo: Paga rejects bank transfers with more than 2 decimal places (e.g. a 0.5%
+        // fee on ₦9,875 leaves ₦9,825.625), which silently pushed payouts to the wallet fallback.
+        const platformFee = Math.round(winningBid.amount * commissionPercent) / 100;
+        const netAmount = Math.round((winningBid.amount - platformFee) * 100) / 100;
 
         const winnerGkwthWallet = await tx.wallet.findFirst({ where: { userId: winningBid.bidderId, type: "indirect" } });
         if (!winnerGkwthWallet) throw new AppError("Winning bidder has no GKWTH wallet", 400);
@@ -1093,7 +1095,7 @@ export class AuctionService {
             }),
             prisma.auctionListing.findMany({
                 where: { sellerId: user.id, status: { in: ["completed", "cancelled"] } },
-                include: { transactions: true },
+                include: { transactions: true, _count: { select: { bids: true } } },
                 orderBy: { updatedAt: "desc" },
                 take: 20,
             }),
@@ -1103,7 +1105,7 @@ export class AuctionService {
 
         return {
             active: active.map((listing) => ({ ...listing, ...this.deriveListingStats(listing, listing.bids) })),
-            past,
+            past: past.map(({ _count, ...listing }) => ({ ...listing, bidCount: _count.bids })),
             stats: {
                 activeCount: active.filter((a) => a.status === "active").length,
                 totalBidsReceived,

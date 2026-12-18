@@ -425,10 +425,12 @@ export class PagaService {
         options: any = {}
     ): Promise<PagaResponse> {
         const refNumber = referenceNumber || this.generateReference('WDR');
+        // Paga only accepts kobo precision — never send more than 2 decimal places.
+        const amountStr = (Math.round(amount * 100) / 100).toString();
 
         const payload = {
             referenceNumber: refNumber,
-            amount: amount.toString(),
+            amount: amountStr,
             currency: 'NGN',
             destinationBankUUID: destinationBankUUID,
             destinationBankAccountNumber: destinationBankAccountNumber,
@@ -438,7 +440,7 @@ export class PagaService {
 
         const hashParams = [
             refNumber,
-            amount.toString(),
+            amountStr,
             destinationBankUUID,
             destinationBankAccountNumber
         ];
